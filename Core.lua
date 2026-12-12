@@ -15,7 +15,7 @@
 
 AVR = {}
 local AVR = AVR
-AVR.version = "1.0.1"
+AVR.version = "1.0.2"
 
 local sin, cos, tan, abs, sqrt, floor = math.sin, math.cos, math.tan, math.abs, math.sqrt, math.floor
 local PI = math.pi
@@ -222,47 +222,35 @@ end
 --[[ World position of a unit: x (north), y (west), z, mapID.
 
 	Two sources, tried in turn:
-	  SuperWoW's UnitPosition      x, y, z. Measured to answer for players only.
-	  ClassicAPI's UnitPosition    posY, posX, posZ, instanceID - west first.
-	                               Any visible unit, NPCs included. Always at
-	                               C_PlayerInfo.UnitPosition; also the global
-	                               when SuperWoW is absent or loads first.
-	A fourth return tells the two shapes of the global apart.
+	  UnitPosition (global)        SuperWoW, or ClassicAPI when SuperWoW is
+	                               absent. Answers for players at least.
+	  C_PlayerInfo.UnitPosition    ClassicAPI. Any visible unit, NPCs too.
+
+	Both were measured on the 1.12 client with SuperWoW and ClassicAPI
+	(walking along a known facing): each returns north, west, z, mapID, in
+	that order. ClassicAPI's docs give the order as west, north; the client
+	does not, and swapping on that basis mirrors the world: drawings then
+	turn the wrong way with the camera and spin double with the player.
 ]]
-local capiSwap = true -- ClassicAPI order is (west, north); checked once below
-local capiChecked = false
+local function Pos(f, unit)
+	local ok, x, y, z, map = pcall(f, unit)
+	if not ok or type(x) ~= "number" or type(y) ~= "number" then return nil end
+	if type(z) ~= "number" then z = nil end
+	if type(map) ~= "number" then map = nil end
+	return x, y, z, map
+end
 
 local function CapiPos(unit)
 	local f = C_PlayerInfo and C_PlayerInfo.UnitPosition
 	if not f then return nil end
-	local ok, a, b, c, d = pcall(f, unit)
-	if not ok or type(a) ~= "number" or type(b) ~= "number" then return nil end
-	if capiSwap then return b, a, c, d end
-	return a, b, c, d
-end
-
-local function GlobalPos(unit)
-	if not UnitPosition then return nil end
-	local ok, a, b, c, d = pcall(UnitPosition, unit)
-	if not ok or type(a) ~= "number" or type(b) ~= "number" then return nil end
-	if d ~= nil then return b, a, c, d, true end -- ClassicAPI's shape
-	return a, b, c, nil, false
+	return Pos(f, unit)
 end
 
 function AVR:UnitPos(unit)
-	local x, y, z, map, isCapi = GlobalPos(unit)
-	if not capiChecked and x and not isCapi and unit == "player" then
-		-- Both libraries present: let SuperWoW's known order settle
-		-- ClassicAPI's, in case a build returns north first.
-		local a, b = CapiPos("player")
-		if a then
-			capiChecked = true
-			if math.abs(a - x) > 1 and math.abs(b - x) < 1 and math.abs(a - y) < 1 then
-				capiSwap = not capiSwap
-			end
-		end
+	if UnitPosition then
+		local x, y, z, map = Pos(UnitPosition, unit)
+		if x then return x, y, z, map end
 	end
-	if x then return x, y, z, map end
 	return CapiPos(unit)
 end
 
@@ -376,6 +364,22 @@ function AVR:PivotHeight()
 	return raceHeight[race or ""] or 2.0, "race"
 end
 
+-- UnitXP_SP3's camera offsets: side (yards, + = right), height (yards) and
+-- tilt (added to the view direction's z, + = up). Read from its UXP_ cvars,
+-- or from the settings table of older builds. All 0 without UnitXP.
+function AVR:UnitXPCamera()
+	local side = CVarNum("UXP_CameraHorizontalDisplacement")
+	local up = CVarNum("UXP_CameraVerticalDisplacement")
+	local tilt = CVarNum("UXP_CameraPitch")
+	local xp = UnitXP_SP3_Addon
+	if type(xp) == "table" then
+		side = side or tonumber(xp.cameraHorizontalDisplacement)
+		up = up or tonumber(xp.cameraHeight)
+		tilt = tilt or tonumber(xp.cameraPitch)
+	end
+	return side or 0, up or 0, tilt or 0
+end
+
 -- Base field of view in radians, as the client stores it (1.5708 stock).
 function AVR:BaseFov()
 	local f = CVarNum("FoV") -- SuperWoW
@@ -444,6 +448,32 @@ function AVR:ReadView()
 		CVarNum("cameraYaw" .. guess) or 0
 end
 
+-- Sets the camera upvalues for an orbit camera: 'dist' behind the pivot
+-- (px, py, pz) along the view direction, then UnitXP_SP3's offsets: side
+-- (yards, + = right), height (yards) and tilt (added to the view
+-- direction's z), the same steps as its editCamera.cpp, which skips first
+-- person.
+local function Basis(px, py, pz, dist, pitch, yaw, side, up, tilt)
+	local cp, sp = cos(pitch), sin(pitch)
+	local cy, sy = cos(yaw), sin(yaw)
+	camX = px - cy * cp * dist
+	camY = py - sy * cp * dist
+	camZ = pz + sp * dist
+	fX, fY, fZ = cy * cp, sy * cp, -sp
+	rX, rY = sy, -cy
+	if dist >= 0.5 then
+		camX, camY = camX + rX * side, camY + rY * side
+		camZ = camZ + up
+		if tilt ~= 0 then
+			fZ = fZ + tilt
+			local n = sqrt(fX * fX + fY * fY + fZ * fZ)
+			fX, fY, fZ = fX / n, fY / n, fZ / n
+		end
+	end
+	-- up = right x forward; right stays horizontal
+	uX, uY, uZ = rY * fZ, -rX * fZ, rX * fY - rY * fX
+end
+
 function AVR:UpdateCamera()
 	C.ok = false
 	if not self:HasPositions() then C.err = "no UnitPosition (needs SuperWoW or ClassicAPI)" return false end
@@ -466,27 +496,11 @@ function AVR:UpdateCamera()
 	local s = self.settings
 	local pitch = pitchDeg * PI / 180 * (s.pitchSign or 1)
 	local yaw = facing + yawDeg * PI / 180 * (s.yawSign or 1)
-
-	-- Orbit: the camera sits 'dist' behind the pivot along the view direction.
-	local cp, sp = cos(pitch), sin(pitch)
-	local cy, sy = cos(yaw), sin(yaw)
 	local h = self:PivotHeight()
-	local xp = UnitXP_SP3_Addon
-	if type(xp) == "table" and type(xp.cameraHeight) == "number" then h = h + xp.cameraHeight end
-	camX = px - cy * cp * dist
-	camY = py - sy * cp * dist
-	camZ = pz + h + sp * dist
-
-	-- UnitXP can tilt the view without moving the camera.
-	if type(xp) == "table" and type(xp.cameraPitch) == "number" and xp.cameraPitch ~= 0 then
-		pitch = pitch - xp.cameraPitch
-		cp, sp = cos(pitch), sin(pitch)
-	end
-	fX, fY, fZ = cy * cp, sy * cp, -sp
-	rX, rY = sy, -cy
-	uX, uY, uZ = cy * sp, sy * sp, cp
-
+	local side, up, tilt = self:UnitXPCamera()
 	pScale = halfH / tan(self:VerticalFov(scrW / scrH) * 0.5)
+
+	Basis(px, py, pz + h, dist, pitch, yaw, side, up, tilt)
 
 	C.px, C.py, C.pz, C.facing, C.map = px, py, pz, facing, map
 	C.x, C.y, C.z = camX, camY, camZ
@@ -522,6 +536,17 @@ function AVR:ScreenToWorld(sx, sy, z)
 	local t = (z - camZ) / dz
 	if t <= 0 or t > 500 then return nil end
 	return camX + dx * t, camY + dy * t, z
+end
+
+-- Screen position (canvas units, from the bottom left) of a world point,
+-- or nil when it is behind the camera.
+function AVR:WorldToScreen(x, y, z)
+	if not C.ok then return nil end
+	local dx, dy, dz = x - camX, y - camY, z - camZ
+	local zc = dx * fX + dy * fY + dz * fZ
+	if zc < NEAR then return nil end
+	return halfW + (dx * rX + dy * rY) / zc * pScale,
+		halfH + (dx * uX + dy * uY + dz * uZ) / zc * pScale
 end
 
 -- World position under the mouse cursor on the plane at height z.
