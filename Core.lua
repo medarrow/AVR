@@ -15,7 +15,7 @@
 
 AVR = {}
 local AVR = AVR
-AVR.version = "1.0.2"
+AVR.version = "1.1.0"
 
 local sin, cos, tan, abs, sqrt, floor = math.sin, math.cos, math.tan, math.abs, math.sqrt, math.floor
 local PI = math.pi
@@ -343,7 +343,7 @@ AVR.cam = C
 -- Per-frame camera state, kept in upvalues for the projection hot path.
 local camX, camY, camZ = 0, 0, 0
 local fX, fY, fZ = 1, 0, 0 -- forward
-local rX, rY = 0, -1       -- right (always horizontal)
+local rX, rY, rZ = 0, -1, 0 -- right (horizontal unless CamInfo says otherwise)
 local uX, uY, uZ = 0, 0, 1 -- up
 local pScale = 1           -- screen units per unit of tan(angle)
 local halfW, halfH = 512, 384
@@ -393,6 +393,9 @@ end
 -- Vertical field of view in radians.
 function AVR:VerticalFov(aspect)
 	if self.settings.fov then return self.settings.fov * PI / 180 end
+	if C.source == "CamInfo" and C.fov then
+		return C.fov / sqrt(1 + aspect * aspect)
+	end
 	-- The client derives the vertical angle from its base FoV like this,
 	-- which keeps the diagonal roughly constant across aspect ratios.
 	return self:BaseFov() / sqrt(1 + aspect * aspect)
@@ -460,7 +463,7 @@ local function Basis(px, py, pz, dist, pitch, yaw, side, up, tilt)
 	camY = py - sy * cp * dist
 	camZ = pz + sp * dist
 	fX, fY, fZ = cy * cp, sy * cp, -sp
-	rX, rY = sy, -cy
+	rX, rY, rZ = sy, -cy, 0
 	if dist >= 0.5 then
 		camX, camY = camX + rX * side, camY + rY * side
 		camZ = camZ + up
@@ -474,6 +477,37 @@ local function Basis(px, py, pz, dist, pitch, yaw, side, up, tilt)
 	uX, uY, uZ = rY * fZ, -rX * fZ, rX * fY - rY * fX
 end
 
+-- Tangent of half the vertical view angle for the client's field of view
+-- (CamInfo's fov) and aspect ratio: the client's vertical angle is
+-- fov / sqrt(1 + aspect^2). Checked in game with CamInfo.dll and SuperWoW's
+-- CursorPosition.
+local function TanHalfV(fov, aspect)
+	return tan(fov * 0.5 / sqrt(1 + aspect * aspect))
+end
+
+--[[ The live camera from CamInfo.dll (shipped in AVR's CamInfo folder):
+	position, forward, right and up as the game renders them, after
+	collision, smoothing and UnitXP_SP3's offsets. The matrix's "right" row
+	points to the screen's left, so it is negated. Returns true when the
+	upvalues were set; false without the DLL or a camera.
+]]
+local function CamInfoBasis()
+	local get = CamInfo and CamInfo.Get
+	if type(get) ~= "function" then return false end
+	local x, y, z, fx, fy, fz, rx, ry, rz, ux, uy, uz, fov, aspect = get()
+	if type(x) ~= "number" or type(aspect) ~= "number" then return false end
+	camX, camY, camZ = x, y, z
+	fX, fY, fZ = fx, fy, fz
+	rX, rY, rZ = -rx, -ry, -rz
+	uX, uY, uZ = ux, uy, uz
+	C.fov, C.aspect = fov, aspect
+	return true
+end
+
+function AVR:UsingCamInfo()
+	return self.settings.camInfo ~= false and type(CamInfo) == "table" and type(CamInfo.Get) == "function"
+end
+
 function AVR:UpdateCamera()
 	C.ok = false
 	if not self:HasPositions() then C.err = "no UnitPosition (needs SuperWoW or ClassicAPI)" return false end
@@ -483,9 +517,6 @@ function AVR:UpdateCamera()
 	local facing, src = self:GetFacing()
 	if not facing then C.err = "no player facing" return false end
 
-	local dist, pitchDeg, yawDeg = self:ReadView()
-	if not dist then C.err = "camera cvars unavailable" return false end
-
 	local left, right = WorldFrame:GetLeft(), WorldFrame:GetRight()
 	local bottom, top = WorldFrame:GetBottom(), WorldFrame:GetTop()
 	if not left or not right or not bottom or not top then C.err = "no viewport" return false end
@@ -493,14 +524,31 @@ function AVR:UpdateCamera()
 	if scrW <= 0 or scrH <= 0 then C.err = "no viewport" return false end
 	halfW, halfH = scrW * 0.5, scrH * 0.5
 
-	local s = self.settings
-	local pitch = pitchDeg * PI / 180 * (s.pitchSign or 1)
-	local yaw = facing + yawDeg * PI / 180 * (s.yawSign or 1)
-	local h = self:PivotHeight()
-	local side, up, tilt = self:UnitXPCamera()
-	pScale = halfH / tan(self:VerticalFov(scrW / scrH) * 0.5)
-
-	Basis(px, py, pz + h, dist, pitch, yaw, side, up, tilt)
+	local dist, pitchDeg, yawDeg
+	if self:UsingCamInfo() and CamInfoBasis() then
+		C.source = "CamInfo"
+		-- For the status line: the same numbers a saved view would give.
+		local dx, dy, dz = camX - px, camY - py, camZ - pz
+		dist = sqrt(dx * dx + dy * dy + dz * dz)
+		pitchDeg = math.asin(math.max(-1, math.min(1, -fZ))) * 180 / PI
+		yawDeg = math.mod((math.atan2(fY, fX) - facing) * 180 / PI + 720, 360)
+		if self.settings.fov then
+			pScale = halfH / tan(self.settings.fov * PI / 360)
+		else
+			pScale = halfH / TanHalfV(C.fov, scrW / scrH)
+		end
+	else
+		C.source = "view"
+		dist, pitchDeg, yawDeg = self:ReadView()
+		if not dist then C.err = "camera cvars unavailable" return false end
+		local s = self.settings
+		local pitch = pitchDeg * PI / 180 * (s.pitchSign or 1)
+		local yaw = facing + yawDeg * PI / 180 * (s.yawSign or 1)
+		local h = self:PivotHeight()
+		local side, up, tilt = self:UnitXPCamera()
+		pScale = halfH / tan(self:VerticalFov(scrW / scrH) * 0.5)
+		Basis(px, py, pz + h, dist, pitch, yaw, side, up, tilt)
+	end
 
 	C.px, C.py, C.pz, C.facing, C.map = px, py, pz, facing, map
 	C.x, C.y, C.z = camX, camY, camZ
@@ -531,7 +579,7 @@ function AVR:ScreenToWorld(sx, sy, z)
 	local xn, yn = (sx - halfW) / pScale, (sy - halfH) / pScale
 	local dx = fX + rX * xn + uX * yn
 	local dy = fY + rY * xn + uY * yn
-	local dz = fZ + uZ * yn
+	local dz = fZ + rZ * xn + uZ * yn
 	if dz > -0.001 then return nil end
 	local t = (z - camZ) / dz
 	if t <= 0 or t > 500 then return nil end
@@ -545,7 +593,7 @@ function AVR:WorldToScreen(x, y, z)
 	local dx, dy, dz = x - camX, y - camY, z - camZ
 	local zc = dx * fX + dy * fY + dz * fZ
 	if zc < NEAR then return nil end
-	return halfW + (dx * rX + dy * rY) / zc * pScale,
+	return halfW + (dx * rX + dy * rY + dz * rZ) / zc * pScale,
 		halfH + (dx * uX + dy * uY + dz * uZ) / zc * pScale
 end
 
@@ -707,11 +755,11 @@ end
 local function Line3D(x1, y1, z1, x2, y2, z2)
 	local dx, dy, dz = x1 - camX, y1 - camY, z1 - camZ
 	local za = dx * fX + dy * fY + dz * fZ
-	local xa = dx * rX + dy * rY
+	local xa = dx * rX + dy * rY + dz * rZ
 	local ya = dx * uX + dy * uY + dz * uZ
 	dx, dy, dz = x2 - camX, y2 - camY, z2 - camZ
 	local zb = dx * fX + dy * fY + dz * fZ
-	local xb = dx * rX + dy * rY
+	local xb = dx * rX + dy * rY + dz * rZ
 	local yb = dx * uX + dy * uY + dz * uZ
 
 	if za < NEAR then
@@ -732,15 +780,15 @@ local osx, osy = {}, {}
 local function Tri3D(x1, y1, z1, x2, y2, z2, x3, y3, z3)
 	local dx, dy, dz = x1 - camX, y1 - camY, z1 - camZ
 	tvz[1] = dx * fX + dy * fY + dz * fZ
-	tvx[1] = dx * rX + dy * rY
+	tvx[1] = dx * rX + dy * rY + dz * rZ
 	tvy[1] = dx * uX + dy * uY + dz * uZ
 	dx, dy, dz = x2 - camX, y2 - camY, z2 - camZ
 	tvz[2] = dx * fX + dy * fY + dz * fZ
-	tvx[2] = dx * rX + dy * rY
+	tvx[2] = dx * rX + dy * rY + dz * rZ
 	tvy[2] = dx * uX + dy * uY + dz * uZ
 	dx, dy, dz = x3 - camX, y3 - camY, z3 - camZ
 	tvz[3] = dx * fX + dy * fY + dz * fZ
-	tvx[3] = dx * rX + dy * rY
+	tvx[3] = dx * rX + dy * rY + dz * rZ
 	tvy[3] = dx * uX + dy * uY + dz * uZ
 
 	-- clip against the near plane; leaves 0, 3 or 4 vertices
@@ -938,7 +986,36 @@ function AVR:OnFrame()
 	HideUnused()
 end
 
-canvas:SetScript("OnUpdate", function() AVR:OnFrame() end)
+--[[ When to draw. OnUpdate scripts run before the game updates its camera
+	for the frame, so drawing there uses the previous frame's camera, and
+	drawings trail the view by a frame while it turns. CamInfo.dll 1.1+ calls
+	CamInfo.OnFrame right after the camera update: AVR draws from there when
+	it can, and from OnUpdate otherwise. The CamInfo table comes back empty
+	after a /reload (and may appear after AVR loads), so the hook is checked
+	every frame. Another addon's OnFrame is kept and called first.
+]]
+local function OnCameraFrame()
+	local prev = AVR.camInfoPrev
+	if prev then prev() end
+	if AVR.db and AVR:UsingCamInfo() then
+		AVR.camInfoSeen = true
+		AVR:OnFrame()
+	end
+end
+
+canvas:SetScript("OnUpdate", function()
+	local ci = CamInfo
+	if type(ci) == "table" and type(ci.Frame) == "function" and ci.OnFrame ~= OnCameraFrame then
+		AVR.camInfoPrev = ci.OnFrame
+		ci.OnFrame = OnCameraFrame
+	end
+	-- The callback drew since the last OnUpdate: leave it to the callback.
+	if AVR.camInfoSeen then
+		AVR.camInfoSeen = false
+	else
+		AVR:OnFrame()
+	end
+end)
 
 -------------------------------------------------------------------------------
 -- Public API for other addons (boss mods and the like)

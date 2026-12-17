@@ -19,3 +19,6 @@ __pycache__/
 
 # Scratch work (kept local)
 .scratch/
+
+# Built DLL (attached to releases instead)
+CamInfo/build/

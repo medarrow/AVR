@@ -1,0 +1,327 @@
+// CamInfo: exposes the WoW 1.12.1 (build 5875) client's live camera to Lua.
+//
+// Loaded through VanillaFixes' dlls.txt, like nampower or UnitXP_SP3. It registers the global table
+// `CamInfo` in the interface's Lua state:
+//
+//   CamInfo.Get()  -> x, y, z,  fx, fy, fz,  rx, ry, rz,  ux, uy, uz,  fov, aspect, near
+//       The camera as the game renders it this frame: after collision, smoothing and other DLLs' changes
+//       (UnitXP_SP3's height, side and pitch). Position in world yards, in the same frame as UnitPosition
+//       (x north, y west, z up). f/r/u are unit vectors: forward, the camera's "right" row of its matrix
+//       (it points to the screen's LEFT, see the README), and up. fov is in radians, aspect is
+//       width / height. nil when there is no camera (character select, loading).
+//   CamInfo.Project(x, y, z) -> sx, sy, depth
+//       Where a world point lands on the screen: sx, sy from -1 to 1 across the 3D view (left to right,
+//       bottom to top), depth in yards along the view. nil when the point is behind the near plane.
+//   CamInfo.Field(offset) -> number
+//       The float at camera + offset (0..0x1FC, multiple of 4), for research. nil without a camera.
+//   CamInfo.Frame() -> number of camera updates so far (one per rendered frame)
+//   CamInfo.OnFrame = function() ... end
+//       Optional. Called right after the game updates the camera each frame, before the frame is drawn.
+//       OnUpdate scripts run BEFORE the camera update, so anything placed from OnUpdate uses the previous
+//       frame's camera and trails it by a frame while the view turns. Place screen-space things here instead.
+//       Errors show like any script error.
+//   CamInfo.Version -> "1.1.0"
+//
+// Like UnitXP_SP3, SuperWoW and SeasonFX, it turns off the client's "Lua C functions must be inside WoW.exe"
+// check (0x42A320) so Lua can call it. Hooks of DLLs that do the same chain.
+
+#include <windows.h>
+
+#include <cmath>
+#include <cstdint>
+#include <cstdarg>
+#include <cstdio>
+#include <cstring>
+
+#include "MinHook.h"
+
+#define CAMINFO_VERSION "1.1.0"
+
+namespace {
+
+// ---------------------------------------------------------------- client addresses (1.12.1.5875)
+constexpr uintptr_t kGetActiveCamera = 0x4818F0;      // CCamera* __cdecl()
+constexpr uintptr_t kCameraOnFrame = 0x511BC0;        // uint32 __fastcall(unused, CCamera*) - once per frame
+constexpr uintptr_t kCheckFunctionPointer = 0x42A320; // "Lua C functions must be inside WoW.exe"
+constexpr uintptr_t kGetContext = 0x7040D0;           // lua_State* __cdecl() - the interface's Lua state
+constexpr uintptr_t kGetTop = 0x6F3070;
+constexpr uintptr_t kSetTop = 0x6F3080;
+constexpr uintptr_t kType = 0x6F3400;
+constexpr uintptr_t kToNumber = 0x6F3620;
+constexpr uintptr_t kPushNil = 0x6F37F0;
+constexpr uintptr_t kPushNumber = 0x6F3810;
+constexpr uintptr_t kPushString = 0x6F3890;
+constexpr uintptr_t kGetTable = 0x6F3A40;
+constexpr uintptr_t kSetTable = 0x6F3E20;
+constexpr uintptr_t kOpenLib = 0x6F4DC0;
+constexpr uintptr_t kRawGetI = 0x6F3BC0;
+constexpr uintptr_t kPCall = 0x6F41A0;
+constexpr uintptr_t kErrorHandlerRef = 0x8722C8;  // registry ref of the client's script error handler
+constexpr uintptr_t kScriptState = 0xCEEAC0;      // script execution state (as UnitXP_SP3's timers use it)
+constexpr uintptr_t kScriptDepth = 0xCEEAC4;
+
+// CCamera fields
+constexpr uintptr_t kCamPos = 0x08;     // C3Vector
+constexpr uintptr_t kCamMatrix = 0x14;  // 3x3 floats: forward, right, up
+constexpr uintptr_t kCamNear = 0x38;
+constexpr uintptr_t kCamFov = 0x40;
+constexpr uintptr_t kCamAspect = 0x44;
+
+typedef int(__fastcall* LuaCFunction)(void* L);
+struct LuaReg {
+  const char* name;
+  LuaCFunction func;
+};
+
+const auto pGetActiveCamera = reinterpret_cast<uintptr_t(__cdecl*)()>(kGetActiveCamera);
+const auto pGetContext = reinterpret_cast<void*(__cdecl*)()>(kGetContext);
+const auto pGetTop = reinterpret_cast<int(__fastcall*)(void*)>(kGetTop);
+const auto pSetTop = reinterpret_cast<void(__fastcall*)(void*, int)>(kSetTop);
+const auto pType = reinterpret_cast<int(__fastcall*)(void*, int)>(kType);
+const auto pToNumber = reinterpret_cast<double(__fastcall*)(void*, int)>(kToNumber);
+const auto pPushNil = reinterpret_cast<void(__fastcall*)(void*)>(kPushNil);
+const auto pPushNumber = reinterpret_cast<void(__fastcall*)(void*, double)>(kPushNumber);
+const auto pPushString = reinterpret_cast<void(__fastcall*)(void*, const char*)>(kPushString);
+const auto pGetTable = reinterpret_cast<void(__fastcall*)(void*, int)>(kGetTable);
+const auto pSetTable = reinterpret_cast<void(__fastcall*)(void*, int)>(kSetTable);
+const auto pRawGetI = reinterpret_cast<void(__fastcall*)(void*, int, int)>(kRawGetI);
+const auto pPCall = reinterpret_cast<int(__fastcall*)(void*, int, int, int)>(kPCall);
+const auto pOpenLib = reinterpret_cast<void(__fastcall*)(void*, const char*, const LuaReg*, int)>(kOpenLib);
+
+constexpr int kGlobals = -10001;
+constexpr int kRegistry = -10000;
+constexpr int kTNil = 0, kTNumber = 3, kTTable = 5, kTFunction = 6;
+
+// ---------------------------------------------------------------- log (CamInfo.log next to WoW.exe)
+FILE* g_log = nullptr;
+
+void logf(const char* fmt, ...) {
+  if (!g_log) return;
+  SYSTEMTIME t;
+  GetLocalTime(&t);
+  std::fprintf(g_log, "%02d:%02d:%02d ", t.wHour, t.wMinute, t.wSecond);
+  va_list ap;
+  va_start(ap, fmt);
+  std::vfprintf(g_log, fmt, ap);
+  va_end(ap);
+  std::fputc('\n', g_log);
+  std::fflush(g_log);
+}
+
+void openLog() {
+  char path[MAX_PATH];
+  DWORD n = GetModuleFileNameA(nullptr, path, MAX_PATH);
+  while (n > 0 && path[n - 1] != '\\' && path[n - 1] != '/') --n;
+  if (n + 12 >= MAX_PATH) return;
+  std::memcpy(path + n, "CamInfo.log", 12);
+  g_log = std::fopen(path, "wb");
+}
+
+// ---------------------------------------------------------------- camera access
+bool validPtr(uintptr_t p) { return p > 0x10000 && p < 0x7FFF0000 && (p & 3) == 0; }
+
+uintptr_t camera() {
+  uintptr_t c = pGetActiveCamera();
+  return validPtr(c) ? c : 0;
+}
+
+float field(uintptr_t cam, uintptr_t off) { return *reinterpret_cast<const float*>(cam + off); }
+
+// ---------------------------------------------------------------- Lua functions
+int __fastcall lGet(void* L) {
+  uintptr_t c = camera();
+  if (!c) {
+    pPushNil(L);
+    return 1;
+  }
+  for (uintptr_t off = kCamPos; off < kCamPos + 12; off += 4) pPushNumber(L, field(c, off));
+  for (uintptr_t off = kCamMatrix; off < kCamMatrix + 36; off += 4) pPushNumber(L, field(c, off));
+  pPushNumber(L, field(c, kCamFov));
+  pPushNumber(L, field(c, kCamAspect));
+  pPushNumber(L, field(c, kCamNear));
+  return 15;
+}
+
+int __fastcall lProject(void* L) {
+  uintptr_t c = camera();
+  if (!c || pGetTop(L) < 3 || pType(L, 1) != kTNumber || pType(L, 2) != kTNumber || pType(L, 3) != kTNumber) {
+    pPushNil(L);
+    return 1;
+  }
+  const float* m = reinterpret_cast<const float*>(c + kCamMatrix);
+  double dx = pToNumber(L, 1) - field(c, kCamPos);
+  double dy = pToNumber(L, 2) - field(c, kCamPos + 4);
+  double dz = pToNumber(L, 3) - field(c, kCamPos + 8);
+  double depth = dx * m[0] + dy * m[1] + dz * m[2];
+  double nearClip = field(c, kCamNear);
+  if (!(depth > (nearClip > 0.0 ? nearClip : 0.01))) {
+    pPushNil(L);
+    return 1;
+  }
+  double side = dx * m[3] + dy * m[4] + dz * m[5];  // + = screen left
+  double up = dx * m[6] + dy * m[7] + dz * m[8];
+  double aspect = field(c, kCamAspect);
+  if (!(aspect > 0.1)) aspect = 4.0 / 3.0;
+  // The client's vertical view angle is fov / sqrt(1 + aspect^2) (checked in game against SuperWoW's
+  // CursorPosition).
+  double tanHalfV = std::tan(field(c, kCamFov) * 0.5 / std::sqrt(1.0 + aspect * aspect));
+  if (!(tanHalfV > 1e-4)) {
+    pPushNil(L);
+    return 1;
+  }
+  pPushNumber(L, -side / depth / (tanHalfV * aspect));
+  pPushNumber(L, up / depth / tanHalfV);
+  pPushNumber(L, depth);
+  return 3;
+}
+
+int __fastcall lField(void* L) {
+  uintptr_t c = camera();
+  if (!c || pGetTop(L) < 1 || pType(L, 1) != kTNumber) {
+    pPushNil(L);
+    return 1;
+  }
+  double o = pToNumber(L, 1);
+  if (!(o >= 0 && o < 0x200)) {
+    pPushNil(L);
+    return 1;
+  }
+  uintptr_t off = static_cast<uintptr_t>(o) & ~static_cast<uintptr_t>(3);
+  pPushNumber(L, field(c, off));
+  return 1;
+}
+
+uint32_t g_frames = 0;
+
+int __fastcall lFrame(void* L) {
+  pPushNumber(L, g_frames);
+  return 1;
+}
+
+const LuaReg kFunctions[] = {
+    {"Frame", &lFrame},
+    {"Get", &lGet},
+    {"Project", &lProject},
+    {"Field", &lField},
+    {nullptr, nullptr},
+};
+
+// ---------------------------------------------------------------- registration
+void* g_registeredIn = nullptr;
+
+void ensureRegistered() {
+  void* L = pGetContext();
+  if (!validPtr(reinterpret_cast<uintptr_t>(L))) return;
+  if (L == g_registeredIn) {
+    // A /reload makes a new state at the same address sometimes; look the table up to be sure.
+    pPushString(L, "CamInfo");
+    pGetTable(L, kGlobals);
+    bool present = pType(L, -1) != kTNil;
+    pSetTop(L, -2);
+    if (present) return;
+  }
+  int top = pGetTop(L);
+  pOpenLib(L, "CamInfo", kFunctions, 0);  // leaves the table on the stack
+  pPushString(L, "Version");
+  pPushString(L, CAMINFO_VERSION);
+  pSetTable(L, -3);
+  pSetTop(L, top);
+  g_registeredIn = L;
+  logf("CamInfo API registered in Lua state %p", L);
+}
+
+// Calls CamInfo.OnFrame() when it is a function, under the client's error handler.
+void callOnFrame() {
+  void* L = pGetContext();
+  if (!validPtr(reinterpret_cast<uintptr_t>(L)) || L != g_registeredIn) return;
+  int top = pGetTop(L);
+  pRawGetI(L, kRegistry, *reinterpret_cast<const int*>(kErrorHandlerRef));  // top+1: error handler
+  pPushString(L, "CamInfo");
+  pGetTable(L, kGlobals);                                                   // top+2: CamInfo
+  if (pType(L, -1) == kTTable) {
+    pPushString(L, "OnFrame");
+    pGetTable(L, top + 2);                                                  // top+3: CamInfo.OnFrame
+    if (pType(L, -1) == kTFunction) {
+      int* depth = reinterpret_cast<int*>(kScriptDepth);
+      uint32_t* state = reinterpret_cast<uint32_t*>(kScriptState);
+      uint32_t saved = *state;
+      ++*depth;
+      pPCall(L, 0, 0, top + 1);  // an error goes through the client's handler, like any script's
+      *state = saved;
+      if (--*depth < 0) *depth = 0;
+    }
+  }
+  pSetTop(L, top);
+}
+
+// ---------------------------------------------------------------- hooks
+typedef void(__fastcall* CheckFn)(uint32_t);
+CheckFn oCheck = nullptr;
+void __fastcall hkCheck(uint32_t) {}
+
+typedef uint32_t(__fastcall* OnFrameFn)(uint32_t, uint32_t);
+OnFrameFn oOnFrame = nullptr;
+uint32_t __fastcall hkOnFrame(uint32_t unused, uint32_t cam) {
+  uint32_t r = oOnFrame(unused, cam);
+  ++g_frames;
+  ensureRegistered();
+  callOnFrame();
+  return r;
+}
+
+bool g_installed = false;
+
+bool hook(uintptr_t target, void* detour, void** original, const char* what) {
+  uint8_t b = *reinterpret_cast<const uint8_t*>(target);
+  // A normal prologue, or another DLL's hook jump.
+  if (b != 0x55 && b != 0xE9 && b != 0x56 && b != 0x83) {
+    logf("0x%08X (%s) starts with 0x%02X: not the 1.12.1 (5875) client", (unsigned)target, what, b);
+    return false;
+  }
+  MH_STATUS s = MH_CreateHook(reinterpret_cast<void*>(target), detour, original);
+  if (s != MH_OK) {
+    logf("hook %s failed: %s", what, MH_StatusToString(s));
+    return false;
+  }
+  return true;
+}
+
+void start() {
+  openLog();
+  logf("CamInfo %s loaded", CAMINFO_VERSION);
+  if (MH_Initialize() != MH_OK) {
+    logf("MinHook failed to start");
+    return;
+  }
+  bool ok = hook(kCheckFunctionPointer, reinterpret_cast<void*>(&hkCheck), reinterpret_cast<void**>(&oCheck),
+                 "Lua function pointer check") &&
+            hook(kCameraOnFrame, reinterpret_cast<void*>(&hkOnFrame), reinterpret_cast<void**>(&oOnFrame),
+                 "CCamera::OnFrame");
+  if (!ok || MH_EnableHook(MH_ALL_HOOKS) != MH_OK) {
+    logf("hooks not installed; CamInfo stays off");
+    MH_RemoveHook(MH_ALL_HOOKS);
+    MH_Uninitialize();
+    return;
+  }
+  g_installed = true;
+  logf("ready");
+}
+
+void stop() {
+  if (!g_installed) return;
+  MH_DisableHook(MH_ALL_HOOKS);
+  MH_Uninitialize();
+  g_installed = false;
+}
+
+}  // namespace
+
+BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
+  if (reason == DLL_PROCESS_ATTACH) {
+    DisableThreadLibraryCalls(module);
+    start();
+  } else if (reason == DLL_PROCESS_DETACH && reserved == nullptr) {
+    stop();
+  }
+  return TRUE;
+}

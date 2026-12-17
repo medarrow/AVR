@@ -532,6 +532,7 @@ local help = {
 	"/avr share - send the current scene to your group",
 	"/avr receive on | off - accept or ignore scenes shared by others",
 	"/avr height <yd|auto>, fov <deg|auto>, yawsign, pitchsign, width <n> - calibration",
+	"/avr caminfo on | off - use CamInfo.dll's live camera when it is loaded",
 	"/avr status - what the camera maths is seeing",
 }
 
@@ -599,6 +600,12 @@ SlashCmdList["AVR"] = function(msg)
 		s.fov = tonumber(args[1])
 		AVR:Print("Vertical FoV: " .. (s.fov and (s.fov .. " deg") or "auto"))
 		AVR:Changed()
+	elseif cmd == "caminfo" then
+		local v = string.lower(args[1] or "")
+		if v == "on" then s.camInfo = nil elseif v == "off" then s.camInfo = false end
+		AVR:Print("CamInfo.dll: " .. (type(CamInfo) == "table" and ("loaded, " .. tostring(CamInfo.Version)) or "not loaded")
+			.. "; AVR uses it: " .. (s.camInfo == false and "no (off)" or (AVR:UsingCamInfo() and "yes" or "no")))
+		AVR:Changed()
 	elseif cmd == "yawsign" then
 		s.yawSign = -(s.yawSign or 1)
 		AVR:Print("Camera yaw sign: " .. s.yawSign)
@@ -618,6 +625,7 @@ SlashCmdList["AVR"] = function(msg)
 			.. ((UnitPosition and capi) and " + " or "") .. (capi and "ClassicAPI" or "")
 			.. ((UnitPosition or capi) and "" or "MISSING")
 			.. ", facing: " .. (c.facingSource or "none")
+			.. ", camera: " .. (AVR:UsingCamInfo() and ("CamInfo.dll " .. tostring(CamInfo.Version)) or "saved view")
 			.. ", view cvars: " .. (AVR.viewSuffix and ("camera*" .. AVR.viewSuffix)
 				or (AVR.viewGuess and ("camera*" .. AVR.viewGuess .. " (unconfirmed - move the camera)") or "none")))
 		if c.ok then
