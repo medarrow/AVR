@@ -21,4 +21,4 @@ __pycache__/
 .scratch/
 
 # Built DLL (attached to releases instead)
-CamInfo/build/
+dll/build/

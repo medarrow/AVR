@@ -19,7 +19,7 @@ so AVR needs a client extension:
 | Unit world positions (`UnitPosition`) | [SuperWoW](https://github.com/balakethelock/SuperWoW) and/or [ClassicAPI](https://github.com/brues-code/ClassicAPI) |
 | Player facing (`GetPlayerFacing`) | ClassicAPI, or else the minimap arrow (stock) |
 | Facing of other units (`UnitFacing`) | ClassicAPI (optional; for cones and arrows on other units) |
-| The exact camera | **CamInfo.dll** (optional, recommended; see below) |
+| The exact camera, and drawing on the ground | **avr.dll** (optional, recommended; see below) |
 
 SuperWoW returns positions for players only. ClassicAPI also returns them for NPCs,
 so marks on mobs need ClassicAPI.
@@ -31,20 +31,29 @@ so marks on mobs need ClassicAPI.
    `Interface\AddOns\AVR\AVR.toc`.
 3. Restart the game, or log out to character select and back in.
 
-### CamInfo.dll (recommended)
+### avr.dll (recommended)
 
-Without help, AVR has to estimate the camera from the saved-view cvars. That
-estimate misses wall collision and smoothing, and drawings drift a few yards. Each
-release also has `CamInfo.dll`, a small read-only DLL that gives Lua the camera the
-game renders with. With it, marks land exactly on the ground and keep up with the
-view while it turns.
+Each release also has `avr.dll`, AVR's helper DLL (called `CamInfo.dll` up to AVR
+1.1.0). With it:
 
-1. Put `CamInfo.dll` next to `WoW.exe`.
-2. Add the line `CamInfo.dll` to `dlls.txt` (VanillaFixes).
-3. Restart the game. `/avr status` shows `camera: CamInfo.dll`.
+- **Marks land exactly where they belong** and keep up with the view while it
+  turns. The DLL gives AVR the camera the game renders with; without it AVR
+  estimates the camera from the saved-view cvars, which miss wall collision and
+  smoothing, and marks drift a few yards.
+- **Marks are drawn on the ground itself**, not on top of the picture: they follow
+  slopes, stairs and rooftops, and units, walls and trees in front of them hide
+  them. This works with multisampling.
 
-`/avr caminfo off` makes AVR ignore it. The DLL's source and Lua API are in
-[CamInfo/](CamInfo/README.md).
+To install it:
+
+1. Put `avr.dll` next to `WoW.exe`.
+2. Add the line `avr.dll` to `dlls.txt` (VanillaFixes). If an older AVR had you
+   add `CamInfo.dll`, remove that line and the file.
+3. Restart the game. `/avr status` shows `camera: avr.dll` and
+   `ground drawing: on`.
+
+`/avr ground off` draws on top of the world instead, and `/avr caminfo off` stops
+using the DLL's camera. The DLL's source and Lua API are in [dll/](dll/README.md).
 
 ## Usage
 
@@ -72,7 +81,7 @@ A unit can be a token (`player`, `target`, `party2`, `raid14`, `focus`,
 
 ### Calibration
 
-With CamInfo.dll none of this is needed: AVR reads the camera directly.
+With avr.dll none of this is needed: AVR reads the camera directly.
 
 Without it, AVR rebuilds the game camera from the saved-view cvars. Two values can't be read
 exactly, so they are estimated:
@@ -112,13 +121,19 @@ give.
 
 ## Limitations
 
-- Everything is drawn on top of the world, so marks show through walls and units.
-- Marks are flat, and look best on flat ground. Slopes and stairs throw them off.
-- Without CamInfo.dll: when a wall pushes the camera in, marks drift until the
-  camera is free again. To read the camera, AVR saves the live view into **view
-  slot 5** every frame while it is drawing, so anything you saved in view 5 yourself
-  is overwritten. AVR doesn't touch the camera while it has nothing to draw. With
-  CamInfo.dll, AVR never saves a view.
+- With avr.dll's ground drawing:
+  - marks go on terrain and buildings, not on trees, rocks or other props;
+  - they cover up to 128 yards around you, and only surfaces within 25 yards above
+    or below you;
+  - they fade out on surfaces steeper than about 55 degrees.
+- Without avr.dll, or with `/avr ground off`: everything is drawn on top of the
+  world, so marks show through walls and units. Marks are flat and look best on
+  flat ground; slopes and stairs throw them off.
+- Without avr.dll: when a wall pushes the camera in, marks drift until the camera
+  is free again. To read the camera, AVR saves the live view into **view slot 5**
+  every frame while it is drawing, so anything you saved in view 5 yourself is
+  overwritten. AVR doesn't touch the camera while it has nothing to draw. With
+  avr.dll, AVR never saves a view.
 
 ## License
 

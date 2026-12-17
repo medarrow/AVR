@@ -1,7 +1,8 @@
-// CamInfo: exposes the WoW 1.12.1 (build 5875) client's live camera to Lua.
+// avr.dll: AVR's helper DLL for the WoW 1.12.1 (build 5875) client (formerly CamInfo.dll).
 //
-// Loaded through VanillaFixes' dlls.txt, like nampower or UnitXP_SP3. It registers the global table
-// `CamInfo` in the interface's Lua state:
+// Loaded through VanillaFixes' dlls.txt, like nampower or UnitXP_SP3. It registers two global tables in the
+// interface's Lua state: `CamInfo` (the live camera) and `AVRDecals` (shapes projected onto the ground, see
+// decals.cpp).
 //
 //   CamInfo.Get()  -> x, y, z,  fx, fy, fz,  rx, ry, rz,  ux, uy, uz,  fov, aspect, near
 //       The camera as the game renders it this frame: after collision, smoothing and other DLLs' changes
@@ -20,7 +21,16 @@
 //       OnUpdate scripts run BEFORE the camera update, so anything placed from OnUpdate uses the previous
 //       frame's camera and trails it by a frame while the view turns. Place screen-space things here instead.
 //       Errors show like any script error.
-//   CamInfo.Version -> "1.1.0"
+//   CamInfo.Version -> the DLL version
+//
+//   AVRDecals.Begin(cx, cy, half, zMid, zBand)   start a new set of shapes: a square of the map
+//       (cx +- half, cy +- half yards) and the heights that take them (zMid +- zBand)
+//   AVRDecals.Tri(x1, y1, x2, y2, x3, y3, r, g, b, a)    a filled triangle (map x/y, colour 0..1)
+//   AVRDecals.Line(x1, y1, x2, y2, width, r, g, b, a)    a line, width in yards
+//   AVRDecals.End()      shows the set from the next frame on (until the next End or Clear)
+//   AVRDecals.Clear()    no shapes
+//   AVRDecals.Status()   -> hooked, redrawn, tris, active, note: whether the last frame drew them
+//   AVRDecals.Set(name, value) / Get(name)   "enabled", "size" (texture 512..4096), "slopeLo", "slopeHi"
 //
 // Like UnitXP_SP3, SuperWoW and SeasonFX, it turns off the client's "Lua C functions must be inside WoW.exe"
 // check (0x42A320) so Lua can call it. Hooks of DLLs that do the same chain.
@@ -34,8 +44,29 @@
 #include <cstring>
 
 #include "MinHook.h"
+#include "common.h"
 
-#define CAMINFO_VERSION "1.1.0"
+#define CAMINFO_VERSION AVR_DLL_VERSION
+
+namespace avr {
+FILE* g_log = nullptr;
+
+void logf(const char* fmt, ...) {
+  if (!g_log) return;
+  SYSTEMTIME t;
+  GetLocalTime(&t);
+  std::fprintf(g_log, "%02d:%02d:%02d ", t.wHour, t.wMinute, t.wSecond);
+  va_list ap;
+  va_start(ap, fmt);
+  std::vfprintf(g_log, fmt, ap);
+  va_end(ap);
+  std::fputc('\n', g_log);
+  std::fflush(g_log);
+}
+}  // namespace avr
+
+using avr::logf;
+using avr::g_log;
 
 namespace {
 
@@ -86,34 +117,21 @@ const auto pGetTable = reinterpret_cast<void(__fastcall*)(void*, int)>(kGetTable
 const auto pSetTable = reinterpret_cast<void(__fastcall*)(void*, int)>(kSetTable);
 const auto pRawGetI = reinterpret_cast<void(__fastcall*)(void*, int, int)>(kRawGetI);
 const auto pPCall = reinterpret_cast<int(__fastcall*)(void*, int, int, int)>(kPCall);
+const auto pToString = reinterpret_cast<const char*(__fastcall*)(void*, int)>(0x6F3690);
+const auto pPushBoolean = reinterpret_cast<void(__fastcall*)(void*, int)>(0x6F39F0);
 const auto pOpenLib = reinterpret_cast<void(__fastcall*)(void*, const char*, const LuaReg*, int)>(kOpenLib);
 
 constexpr int kGlobals = -10001;
 constexpr int kRegistry = -10000;
-constexpr int kTNil = 0, kTNumber = 3, kTTable = 5, kTFunction = 6;
+constexpr int kTNil = 0, kTNumber = 3, kTString = 4, kTTable = 5, kTFunction = 6;
 
-// ---------------------------------------------------------------- log (CamInfo.log next to WoW.exe)
-FILE* g_log = nullptr;
-
-void logf(const char* fmt, ...) {
-  if (!g_log) return;
-  SYSTEMTIME t;
-  GetLocalTime(&t);
-  std::fprintf(g_log, "%02d:%02d:%02d ", t.wHour, t.wMinute, t.wSecond);
-  va_list ap;
-  va_start(ap, fmt);
-  std::vfprintf(g_log, fmt, ap);
-  va_end(ap);
-  std::fputc('\n', g_log);
-  std::fflush(g_log);
-}
-
+// ---------------------------------------------------------------- log (avr.log next to WoW.exe)
 void openLog() {
   char path[MAX_PATH];
   DWORD n = GetModuleFileNameA(nullptr, path, MAX_PATH);
   while (n > 0 && path[n - 1] != '\\' && path[n - 1] != '/') --n;
-  if (n + 12 >= MAX_PATH) return;
-  std::memcpy(path + n, "CamInfo.log", 12);
+  if (n + 8 >= MAX_PATH) return;
+  std::memcpy(path + n, "avr.log", 8);
   g_log = std::fopen(path, "wb");
 }
 
@@ -206,6 +224,80 @@ const LuaReg kFunctions[] = {
     {nullptr, nullptr},
 };
 
+// ---------------------------------------------------------------- AVRDecals
+
+double num(void* L, int i) { return pType(L, i) == kTNumber ? pToNumber(L, i) : 0.0; }
+
+uint32_t colourAt(void* L, int i) {
+  auto c = [&](int k) {
+    double v = pGetTop(L) >= k && pType(L, k) == kTNumber ? pToNumber(L, k) : 1.0;
+    if (!(v > 0)) v = 0;
+    if (v > 1) v = 1;
+    return (uint32_t)(v * 255.0 + 0.5);
+  };
+  return (c(i + 3) << 24) | (c(i) << 16) | (c(i + 1) << 8) | c(i + 2);
+}
+
+int __fastcall dBegin(void* L) {
+  avr::decals::begin(num(L, 1), num(L, 2), num(L, 3), num(L, 4), num(L, 5));
+  return 0;
+}
+
+int __fastcall dTri(void* L) {
+  float x[3] = {(float)num(L, 1), (float)num(L, 3), (float)num(L, 5)};
+  float y[3] = {(float)num(L, 2), (float)num(L, 4), (float)num(L, 6)};
+  avr::decals::tri(x, y, colourAt(L, 7));
+  return 0;
+}
+
+int __fastcall dLine(void* L) {
+  avr::decals::line((float)num(L, 1), (float)num(L, 2), (float)num(L, 3), (float)num(L, 4), (float)num(L, 5),
+                    colourAt(L, 6));
+  return 0;
+}
+
+int __fastcall dEnd(void*) {
+  avr::decals::end();
+  return 0;
+}
+
+int __fastcall dClear(void*) {
+  avr::decals::clear();
+  return 0;
+}
+
+int __fastcall dStatus(void* L) {
+  avr::decals::Status s = avr::decals::status();
+  pPushBoolean(L, s.deviceHooked);
+  pPushNumber(L, s.redrawn);
+  pPushNumber(L, s.tris);
+  pPushBoolean(L, s.active);
+  pPushString(L, s.note ? s.note : "");
+  return 5;
+}
+
+int __fastcall dSet(void* L) {
+  bool ok = pGetTop(L) >= 2 && pType(L, 1) == kTString && pType(L, 2) == kTNumber &&
+            avr::decals::set(pToString(L, 1), pToNumber(L, 2));
+  pPushBoolean(L, ok);
+  return 1;
+}
+
+int __fastcall dGet(void* L) {
+  double v;
+  if (pGetTop(L) >= 1 && pType(L, 1) == kTString && avr::decals::get(pToString(L, 1), v))
+    pPushNumber(L, v);
+  else
+    pPushNil(L);
+  return 1;
+}
+
+const LuaReg kDecalFunctions[] = {
+    {"Begin", &dBegin}, {"Tri", &dTri},       {"Line", &dLine}, {"End", &dEnd},
+    {"Clear", &dClear}, {"Status", &dStatus}, {"Set", &dSet},   {"Get", &dGet},
+    {nullptr, nullptr},
+};
+
 // ---------------------------------------------------------------- registration
 void* g_registeredIn = nullptr;
 
@@ -226,8 +318,13 @@ void ensureRegistered() {
   pPushString(L, CAMINFO_VERSION);
   pSetTable(L, -3);
   pSetTop(L, top);
+  pOpenLib(L, "AVRDecals", kDecalFunctions, 0);
+  pPushString(L, "Version");
+  pPushString(L, CAMINFO_VERSION);
+  pSetTable(L, -3);
+  pSetTop(L, top);
   g_registeredIn = L;
-  logf("CamInfo API registered in Lua state %p", L);
+  logf("CamInfo and AVRDecals registered in Lua state %p", L);
 }
 
 // Calls CamInfo.OnFrame() when it is a function, under the client's error handler.
@@ -288,7 +385,7 @@ bool hook(uintptr_t target, void* detour, void** original, const char* what) {
 
 void start() {
   openLog();
-  logf("CamInfo %s loaded", CAMINFO_VERSION);
+  logf("avr.dll %s loaded", CAMINFO_VERSION);
   if (MH_Initialize() != MH_OK) {
     logf("MinHook failed to start");
     return;
@@ -297,8 +394,9 @@ void start() {
                  "Lua function pointer check") &&
             hook(kCameraOnFrame, reinterpret_cast<void*>(&hkOnFrame), reinterpret_cast<void**>(&oOnFrame),
                  "CCamera::OnFrame");
+  if (ok && !avr::decals::installHooks()) logf("ground decals unavailable");
   if (!ok || MH_EnableHook(MH_ALL_HOOKS) != MH_OK) {
-    logf("hooks not installed; CamInfo stays off");
+    logf("hooks not installed; avr.dll stays off");
     MH_RemoveHook(MH_ALL_HOOKS);
     MH_Uninitialize();
     return;

@@ -5,5 +5,5 @@
 .gitignore export-ignore
 .gitattributes export-ignore
 .github export-ignore
-CamInfo export-ignore
+dll export-ignore
 *.cmd text eol=crlf

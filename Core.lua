@@ -15,7 +15,7 @@
 
 AVR = {}
 local AVR = AVR
-AVR.version = "1.1.0"
+AVR.version = "1.2.0"
 
 local sin, cos, tan, abs, sqrt, floor = math.sin, math.cos, math.tan, math.abs, math.sqrt, math.floor
 local PI = math.pi
@@ -751,8 +751,18 @@ local function Tri2D(ax, ay, bx, by, cx, cy)
 	t:Show()
 end
 
+-- Ground decals (avr.dll): while a frame is built for them, shapes go to
+-- the DLL as map triangles instead of screen textures. See AVR:OnFrame.
+local decalMode = false
+local DecalLine, DecalTri
+local DECAL_WIDTH = 0.1 -- yards per unit of line width
+
 -- A line between two world points, in the current colour and width.
 local function Line3D(x1, y1, z1, x2, y2, z2)
+	if decalMode then
+		DecalLine(x1, y1, x2, y2, lineW * DECAL_WIDTH, colR, colG, colB, colA)
+		return
+	end
 	local dx, dy, dz = x1 - camX, y1 - camY, z1 - camZ
 	local za = dx * fX + dy * fY + dz * fZ
 	local xa = dx * rX + dy * rY + dz * rZ
@@ -778,6 +788,10 @@ end
 local tvx, tvy, tvz = {}, {}, {}
 local osx, osy = {}, {}
 local function Tri3D(x1, y1, z1, x2, y2, z2, x3, y3, z3)
+	if decalMode then
+		DecalTri(x1, y1, x2, y2, x3, y3, colR, colG, colB, fillA)
+		return
+	end
 	local dx, dy, dz = x1 - camX, y1 - camY, z1 - camZ
 	tvz[1] = dx * fX + dy * fY + dz * fZ
 	tvx[1] = dx * rX + dy * rY + dz * rZ
@@ -959,13 +973,57 @@ function AVR:HasWork()
 	return false
 end
 
+--[[ Whether this frame's shapes go to avr.dll as ground decals. The DLL
+	reports on the previous frame: when it had shapes but drew none (no
+	device hook, an unknown renderer), AVR goes back to screen drawing after
+	a few frames and says why once.
+]]
+local DECAL_HALF = 128 -- yards from the player covered by the decal texture
+local decalMisses = 0
+
+function AVR:UsingDecals()
+	local d = AVRDecals
+	return type(d) == "table" and type(d.Begin) == "function" and self.settings.decals ~= false
+		and not self.decalFailed
+end
+
+function AVR:CheckDecals()
+	local _, _, tris, active, note = AVRDecals.Status()
+	if tris and tris > 0 and not active then
+		decalMisses = decalMisses + 1
+		if decalMisses > 30 then
+			self.decalFailed = true
+			AVRDecals.Clear()
+			self:Print("Ground drawing is off (" .. tostring(note) .. "); drawing on top of the world instead.")
+		end
+	else
+		decalMisses = 0
+	end
+end
+
 function AVR:OnFrame()
 	nLines, nTris = 0, 0
+	decalMode = false
 	local work = self.db and self.settings.enabled and self:HasWork()
 	if not work then
 		C.ok, C.err, C.idle = false, nil, true
 	end
+	local decals = self:UsingDecals()
+	if decals then
+		self:CheckDecals()
+		decals = not self.decalFailed
+	end
+	if self.decalsShown and (not decals or not work) then
+		AVRDecals.Clear()
+		self.decalsShown = nil
+	end
 	if work and self:UpdateCamera() then
+		if decals then
+			local d = AVRDecals
+			DecalLine, DecalTri = d.Line, d.Tri
+			d.Begin(C.px, C.py, DECAL_HALF, C.pz, self.settings.decalBand or 25)
+			decalMode = true
+		end
 		for _, scene in ipairs(self.db.scenes) do
 			if scene.visible then
 				for _, m in ipairs(scene.meshes) do self:DrawMesh(m) end
@@ -982,6 +1040,11 @@ function AVR:OnFrame()
 			end
 		end
 		if self.DrawTool then self:DrawTool() end
+		if decalMode then
+			decalMode = false
+			AVRDecals.End()
+			self.decalsShown = true
+		end
 	end
 	HideUnused()
 end
