@@ -6,3 +6,4 @@
 .gitattributes export-ignore
 .github export-ignore
 CamInfo export-ignore
+*.cmd text eol=crlf
