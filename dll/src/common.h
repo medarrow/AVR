@@ -5,7 +5,7 @@
 
 #include <cstdint>
 
-#define AVR_DLL_VERSION "2.0.0"
+#define AVR_DLL_VERSION "2.1.0"
 
 namespace avr {
 
@@ -32,6 +32,8 @@ bool installHooks();
 void begin(double cx, double cy, double half, double zMid, double zBand);
 void tri(const float x[3], const float y[3], uint32_t argb);
 void line(float x1, float y1, float x2, float y2, float width, uint32_t argb);
+void triZ(const float x[3], const float y[3], const float z[3], uint32_t argb);
+void lineZ(float x1, float y1, float z1, float x2, float y2, float z2, float width, uint32_t argb);
 void end();
 void clear();
 bool set(const char* name, double value);
@@ -42,6 +44,8 @@ struct Status {
   int tris;         // triangles in the decal texture
   bool active;      // decals were drawn last frame
   const char* note; // why not, when not
+  bool screen;      // the screen-space pass ran
+  bool mesh;        // the 3D mesh was drawn
 };
 Status status();
 }  // namespace decals

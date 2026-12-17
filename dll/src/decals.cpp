@@ -26,6 +26,8 @@
 
 #include "MinHook.h"
 #include "common.h"
+#include "decal_ps.h"
+#include "fullscreen_vs.h"
 
 namespace avr::decals {
 
@@ -36,14 +38,19 @@ typedef void(__fastcall* WeatherRenderFn)(void* self, void* edx);
 typedef void(__fastcall* ReleaseResFn)(void* self, void* edx, int flag);
 typedef HRESULT(STDMETHODCALLTYPE* DIPFn)(IDirect3DDevice9*, D3DPRIMITIVETYPE, INT, UINT, UINT, UINT, UINT);
 typedef HRESULT(STDMETHODCALLTYPE* ResetFn)(IDirect3DDevice9*, D3DPRESENT_PARAMETERS*);
+typedef HRESULT(STDMETHODCALLTYPE* SetDSFn)(IDirect3DDevice9*, IDirect3DSurface9*);
+typedef HRESULT(STDMETHODCALLTYPE* GetDSFn)(IDirect3DDevice9*, IDirect3DSurface9**);
 
-constexpr int kVtReset = 16, kVtDIP = 82;
+constexpr int kVtReset = 16, kVtSetDS = 39, kVtGetDS = 40, kVtDIP = 82;
+constexpr D3DFORMAT kFmtINTZ = static_cast<D3DFORMAT>(MAKEFOURCC('I', 'N', 'T', 'Z'));
 
 RenderWorldFn oRenderWorld = nullptr;
 WeatherRenderFn oWeatherRender = nullptr;
 ReleaseResFn oReleaseRes = nullptr;
 DIPFn oDIP = nullptr;
 ResetFn oReset = nullptr;
+SetDSFn oSetDS = nullptr;
+GetDSFn oGetDS = nullptr;
 
 IDirect3DDevice9* g_dev = nullptr;
 bool g_codeHooked = false;
@@ -63,12 +70,15 @@ std::unordered_map<IDirect3DVertexDeclaration9*, bool> g_declHasNormal;
 
 // settings
 bool g_enabled = true;
+bool g_ground = true;   // redraw terrain and buildings with the shapes
+bool g_screen = false;  // screen-space pass (MSAA off); takes over from the redraw when it runs
+bool g_mesh3d = false;  // the shapes as flat 3D geometry at their own height, depth-tested
 int g_wantSize = 2048;
 double g_slopeLo = 0.55, g_slopeHi = 0.75;  // n.up: below lo no decal, above hi full
 
 // what Lua sent
 struct Tri {
-  float x[3], y[3];
+  float x[3], y[3], z[3];
   uint32_t argb[3];  // per corner: soft line edges fade to alpha 0
 };
 std::vector<Tri> g_building, g_ready;
@@ -81,9 +91,31 @@ bool g_dirty = false;
 bool g_inWorld = false;
 bool g_weatherDone = false;
 bool g_internal = false;
-bool g_frameOn = false;  // decals are drawn this frame
+bool g_frameOn = false;  // the redraw runs this frame
+bool g_screenOn = false; // the screen-space pass runs this frame
+bool g_screenDrawn = false, g_meshDrawn = false;
 int g_redrawn = 0;
-Status g_last{false, 0, 0, false, "not started"};
+Status g_last{false, 0, 0, false, "not started", false, false};
+
+// matrices of this frame's world draws (screen-space pass, 3D mesh)
+D3DMATRIX g_view{}, g_proj0{}, g_proj1{};
+float g_band0[2] = {0, 1}, g_band1[2] = {0, 1};
+bool g_haveView = false, g_haveProj0 = false, g_haveProj1 = false;
+
+// screen-space pass: readable (INTZ) stand-ins for the game's screen-sized depth buffers
+struct DepthSub {
+  IDirect3DSurface9* game = nullptr;
+  IDirect3DTexture9* tex = nullptr;
+  IDirect3DSurface9* surf = nullptr;
+};
+DepthSub g_subs[4];
+int g_nSubs = 0;
+bool g_swapWanted = false;
+UINT g_bbW = 0, g_bbH = 0;
+const char* g_screenNote = "";
+IDirect3DVertexShader9* g_vs = nullptr;
+IDirect3DPixelShader9* g_ps = nullptr;
+IDirect3DVertexDeclaration9* g_decl = nullptr;
 const char* g_note = "";
 
 template <typename T>
@@ -119,7 +151,38 @@ IDirect3DTexture9* makeRamp(bool band) {
   return t;
 }
 
+DepthSub* subForSurf(IDirect3DSurface9* s) {
+  for (int i = 0; i < g_nSubs; ++i)
+    if (g_subs[i].surf == s) return &g_subs[i];
+  return nullptr;
+}
+
+DepthSub* subForGame(IDirect3DSurface9* g) {
+  for (int i = 0; i < g_nSubs; ++i)
+    if (g_subs[i].game == g) return &g_subs[i];
+  return nullptr;
+}
+
+// Gives the game its own depth buffer back if one of ours is bound, then frees ours.
+void releaseSubs() {
+  if (g_dev && oGetDS && g_nSubs) {
+    IDirect3DSurface9* cur = nullptr;
+    if (SUCCEEDED(oGetDS(g_dev, &cur)) && cur) {
+      if (DepthSub* sub = subForSurf(cur)) oSetDS(g_dev, sub->game);
+      cur->Release();
+    }
+  }
+  for (int i = 0; i < g_nSubs; ++i) {
+    safeRelease(g_subs[i].surf);
+    safeRelease(g_subs[i].tex);
+    safeRelease(g_subs[i].game);
+  }
+  g_nSubs = 0;
+  g_bbW = g_bbH = 0;
+}
+
 void releaseDefaultPool() {
+  releaseSubs();
   safeRelease(g_rtSurf);
   safeRelease(g_rt);
   g_rtSize = 0;
@@ -135,6 +198,9 @@ void releaseAll() {
   releaseDefaultPool();
   safeRelease(g_slopeTex);
   safeRelease(g_bandTex);
+  safeRelease(g_vs);
+  safeRelease(g_ps);
+  safeRelease(g_decl);
   g_declHasNormal.clear();
   g_dev = nullptr;
   logf("decals: the game is destroying its device; released ours");
@@ -465,12 +531,309 @@ void afterDraw(IDirect3DDevice9* d, D3DPRIMITIVETYPE t, INT base, UINT minV, UIN
   ++g_redrawn;
 }
 
+bool isPerspective(const D3DMATRIX& m) { return std::fabs(m._34) > 0.5f && std::fabs(m._44) < 0.001f; }
+
+// The view and the two depth bands' projections of this frame's fixed-function world draws: the world band
+// (viewport depth 0..~0.945) and the far terrain band (~0.945..0.97). The sky is drawn beyond that.
+void noteMatrices(IDirect3DDevice9* d) {
+  IDirect3DVertexShader9* vs = nullptr;
+  d->GetVertexShader(&vs);
+  if (vs) {
+    vs->Release();
+    return;
+  }
+  D3DVIEWPORT9 vp;
+  if (FAILED(d->GetViewport(&vp))) return;
+  D3DMATRIX p;
+  if (FAILED(d->GetTransform(D3DTS_PROJECTION, &p)) || !isPerspective(p)) return;
+  if (vp.MaxZ <= 0.945f && vp.MinZ < 0.01f) {
+    g_proj0 = p, g_band0[0] = vp.MinZ, g_band0[1] = vp.MaxZ, g_haveProj0 = true;
+    if (SUCCEEDED(d->GetTransform(D3DTS_VIEW, &g_view))) g_haveView = true;
+  } else if (vp.MinZ > 0.945f && vp.MinZ < 0.97f) {
+    g_proj1 = p, g_band1[0] = vp.MinZ, g_band1[1] = vp.MaxZ, g_haveProj1 = true;
+  }
+}
+
 HRESULT STDMETHODCALLTYPE hkDIP(IDirect3DDevice9* d, D3DPRIMITIVETYPE t, INT base, UINT minV, UINT numV, UINT start,
                                 UINT prims) {
   HRESULT hr = oDIP(d, t, base, minV, numV, start, prims);
-  if (g_frameOn && g_inWorld && !g_weatherDone && !g_internal && d == g_dev && SUCCEEDED(hr))
-    afterDraw(d, t, base, minV, numV, start, prims);
+  if (g_inWorld && !g_weatherDone && !g_internal && d == g_dev && SUCCEEDED(hr)) {
+    if (g_screenOn || g_mesh3d) noteMatrices(d);
+    if (g_frameOn) afterDraw(d, t, base, minV, numV, start, prims);
+  }
   return hr;
+}
+
+// ---------------------------------------------------------------- screen-space pass
+
+void backBufferSize() {
+  if (g_bbW) return;
+  IDirect3DSurface9* bb = nullptr;
+  if (SUCCEEDED(g_dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) && bb) {
+    D3DSURFACE_DESC desc;
+    bb->GetDesc(&desc);
+    g_bbW = desc.Width, g_bbH = desc.Height;
+    bb->Release();
+  }
+}
+
+// A readable stand-in for one of the game's depth buffers, or nullptr when it cannot have one.
+DepthSub* makeSub(IDirect3DSurface9* game) {
+  D3DSURFACE_DESC desc;
+  if (FAILED(game->GetDesc(&desc))) return nullptr;
+  if (desc.Format == kFmtINTZ) return nullptr;  // already readable (another mod's): leave it
+  if (desc.MultiSampleType != D3DMULTISAMPLE_NONE) {
+    g_screenNote = "screen space needs Multisampling at 1x (Video > Display)";
+    return nullptr;
+  }
+  backBufferSize();
+  if (g_bbW && (desc.Width * 2 < g_bbW || desc.Height * 2 < g_bbH)) return nullptr;  // portraits, minimap...
+  if (g_nSubs >= 4) return nullptr;
+  DepthSub sub{};
+  bool was = g_internal;
+  g_internal = true;
+  bool ok = SUCCEEDED(g_dev->CreateTexture(desc.Width, desc.Height, 1, D3DUSAGE_DEPTHSTENCIL, kFmtINTZ,
+                                           D3DPOOL_DEFAULT, &sub.tex, nullptr)) &&
+            SUCCEEDED(sub.tex->GetSurfaceLevel(0, &sub.surf));
+  g_internal = was;
+  if (!ok) {
+    safeRelease(sub.surf);
+    safeRelease(sub.tex);
+    g_screenNote = "the driver offers no readable (INTZ) depth buffer";
+    return nullptr;
+  }
+  sub.game = game;
+  game->AddRef();
+  g_subs[g_nSubs++] = sub;
+  logf("screen space: readable depth buffer %ux%u stands in for the game's %p", desc.Width, desc.Height, (void*)game);
+  return &g_subs[g_nSubs - 1];
+}
+
+HRESULT STDMETHODCALLTYPE hkSetDS(IDirect3DDevice9* d, IDirect3DSurface9* s) {
+  if (d == g_dev && g_swapWanted && s && !g_internal && !subForSurf(s)) {
+    DepthSub* sub = subForGame(s);
+    if (!sub) sub = makeSub(s);
+    if (sub) s = sub->surf;
+  }
+  return oSetDS(d, s);
+}
+
+HRESULT STDMETHODCALLTYPE hkGetDS(IDirect3DDevice9* d, IDirect3DSurface9** out) {
+  HRESULT hr = oGetDS(d, out);
+  if (SUCCEEDED(hr) && out && *out && d == g_dev && !g_internal && g_nSubs) {
+    if (DepthSub* sub = subForSurf(*out)) {
+      (*out)->Release();
+      *out = sub->game;
+      sub->game->AddRef();
+    }
+  }
+  return hr;
+}
+
+// The depth buffer bound now, if it is one of our readable ones.
+DepthSub* boundSub() {
+  IDirect3DSurface9* cur = nullptr;
+  if (!oGetDS || FAILED(oGetDS(g_dev, &cur)) || !cur) return nullptr;
+  DepthSub* sub = subForSurf(cur);
+  cur->Release();
+  return sub;
+}
+
+// At the end of a world frame (the next frame's clear covers it): bind a readable depth buffer, or give the
+// game its own back.
+void updateDepthSwap() {
+  IDirect3DSurface9* cur = nullptr;
+  if (FAILED(oGetDS(g_dev, &cur)) || !cur) return;
+  if (g_swapWanted) {
+    if (!subForSurf(cur)) {
+      DepthSub* sub = subForGame(cur);
+      if (!sub) sub = makeSub(cur);
+      if (sub) oSetDS(g_dev, sub->surf);
+    }
+  } else if (DepthSub* sub = subForSurf(cur)) {
+    oSetDS(g_dev, sub->game);
+  }
+  cur->Release();
+}
+
+bool ensureShaders() {
+  if (!g_vs && FAILED(g_dev->CreateVertexShader(reinterpret_cast<const DWORD*>(g_fullscreen_vs), &g_vs))) return false;
+  if (!g_ps && FAILED(g_dev->CreatePixelShader(reinterpret_cast<const DWORD*>(g_decal_ps), &g_ps))) return false;
+  if (!g_decl) {
+    D3DVERTEXELEMENT9 el[] = {{0, 0, D3DDECLTYPE_FLOAT4, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 0},
+                              D3DDECL_END()};
+    if (FAILED(g_dev->CreateVertexDeclaration(el, &g_decl))) return false;
+  }
+  return true;
+}
+
+void screenPass() {
+  IDirect3DDevice9* d = g_dev;
+  if (!g_haveView || !g_haveProj0) {
+    g_screenNote = "no world draws seen";
+    return;
+  }
+  if (!ensureShaders()) {
+    g_screenNote = "could not create the shaders";
+    return;
+  }
+  DepthSub* sub = boundSub();
+  if (!sub) {
+    g_screenNote = "the depth buffer is not readable this frame";
+    return;
+  }
+  IDirect3DSurface9* rt = nullptr;
+  if (FAILED(d->GetRenderTarget(0, &rt)) || !rt) return;
+  D3DSURFACE_DESC rd;
+  rt->GetDesc(&rd);
+  rt->Release();
+
+  double inv0[16], inv1[16], vinv[16];
+  if (!invert(g_proj0, inv0) || !invert(g_view, vinv)) return;
+  bool hasFar = g_haveProj1 && invert(g_proj1, inv1);
+  if (!hasFar) memcpy(inv1, inv0, sizeof(inv1));
+  double off[3];
+  worldOffset(vinv, off);
+
+  float c[18][4] = {};
+  c[0][0] = 1.0f / rd.Width, c[0][1] = 1.0f / rd.Height, c[0][2] = (float)rd.Width, c[0][3] = (float)rd.Height;
+  for (int i = 0; i < 16; ++i) c[1 + i / 4][i % 4] = (float)inv0[i];
+  for (int i = 0; i < 16; ++i) c[5 + i / 4][i % 4] = (float)inv1[i];
+  c[9][0] = g_band0[0], c[9][1] = g_band0[1], c[9][2] = g_band1[0], c[9][3] = g_band1[1];
+  c[10][0] = 0.97f, c[10][1] = hasFar ? 1.0f : 0.0f, c[10][2] = (float)g_slopeLo, c[10][3] = (float)g_slopeHi;
+  // view -> world, with the translation (and the camera-relative offset) folded into c15 in double first
+  for (int i = 0; i < 12; ++i) c[11 + i / 4][i % 4] = (float)vinv[i];
+  c[14][3] = 1.0f;
+  // the decal origin is subtracted on the CPU too, so the shader works with small numbers
+  c[15][0] = (float)(vinv[12] + off[0] - g_x0), c[15][1] = (float)(vinv[13] + off[1] - g_y0);
+  c[15][2] = (float)(vinv[14] + off[2] - g_zMid);
+  c[16][0] = 0.0f, c[16][1] = 0.0f, c[16][2] = (float)(1.0 / g_size);
+  c[17][0] = 0.0f, c[17][1] = (float)g_zBand, c[17][2] = (float)(1.0 / (0.1 * g_zBand + 0.5));
+
+  IDirect3DStateBlock9* sb = nullptr;
+  g_internal = true;
+  if (FAILED(d->CreateStateBlock(D3DSBT_ALL, &sb))) {
+    g_internal = false;
+    return;
+  }
+  D3DVIEWPORT9 vp{0, 0, rd.Width, rd.Height, 0, 1};
+  d->SetViewport(&vp);
+  d->SetVertexShader(g_vs);
+  d->SetPixelShader(g_ps);
+  d->SetVertexDeclaration(g_decl);
+  d->SetPixelShaderConstantF(0, &c[0][0], 18);
+  d->SetRenderState(D3DRS_ZENABLE, FALSE);
+  d->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+  d->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+  d->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
+  d->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_ONE);
+  d->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+  d->SetRenderState(D3DRS_SEPARATEALPHABLENDENABLE, FALSE);
+  d->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+  d->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+  d->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+  d->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+  d->SetRenderState(D3DRS_FOGENABLE, FALSE);
+  d->SetRenderState(D3DRS_COLORWRITEENABLE, 0x7);
+  d->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
+  d->SetRenderState(D3DRS_CLIPPING, FALSE);
+  IDirect3DBaseTexture9* tex[2] = {sub->tex, g_rt};
+  for (DWORD st = 0; st < 2; ++st) {
+    bool lin = st == 1;
+    d->SetTexture(st, tex[st]);
+    d->SetSamplerState(st, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+    d->SetSamplerState(st, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+    d->SetSamplerState(st, D3DSAMP_MINFILTER, lin ? D3DTEXF_LINEAR : D3DTEXF_POINT);
+    d->SetSamplerState(st, D3DSAMP_MAGFILTER, lin ? D3DTEXF_LINEAR : D3DTEXF_POINT);
+    d->SetSamplerState(st, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+    d->SetSamplerState(st, D3DSAMP_SRGBTEXTURE, FALSE);
+  }
+  const float tri[3][4] = {{-1, -1, 0, 1}, {-1, 3, 0, 1}, {3, -1, 0, 1}};
+  d->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 1, tri, sizeof(tri[0]));
+  sb->Apply();
+  sb->Release();
+  // the depth texture must not stay bound for sampling (DXVK would make the depth buffer read-only)
+  IDirect3DBaseTexture9* t0 = nullptr;
+  d->GetTexture(0, &t0);
+  if (t0 == sub->tex) d->SetTexture(0, nullptr);
+  if (t0) t0->Release();
+  g_internal = false;
+  g_screenDrawn = true;
+}
+
+// ---------------------------------------------------------------- 3D mesh
+
+void meshPass() {
+  IDirect3DDevice9* d = g_dev;
+  if (!g_haveView || !g_haveProj0 || g_ready.empty()) return;
+  double vinv[16];
+  if (!invert(g_view, vinv)) return;
+  double off[3];
+  worldOffset(vinv, off);
+  // Vertices relative to a point near the shapes keep float precision; the world matrix puts them back.
+  double ox = g_x0 + g_size * 0.5, oy = g_y0 + g_size * 0.5, oz = g_zMid;
+
+  struct V {
+    float x, y, z;
+    DWORD c;
+  };
+  static std::vector<V> verts;
+  verts.clear();
+  for (const Tri& t : g_ready)
+    for (int i = 0; i < 3; ++i)
+      verts.push_back(V{(float)(t.x[i] - ox), (float)(t.y[i] - oy), (float)(t.z[i] + 0.04 - oz), t.argb[i]});
+
+  IDirect3DStateBlock9* sb = nullptr;
+  g_internal = true;
+  if (FAILED(d->CreateStateBlock(D3DSBT_ALL, &sb))) {
+    g_internal = false;
+    return;
+  }
+  D3DMATRIX world{};
+  world._11 = world._22 = world._33 = world._44 = 1;
+  world._41 = (float)(ox - off[0]), world._42 = (float)(oy - off[1]), world._43 = (float)(oz - off[2]);
+  d->SetTransform(D3DTS_WORLD, &world);
+  d->SetTransform(D3DTS_VIEW, &g_view);
+  d->SetTransform(D3DTS_PROJECTION, &g_proj0);
+  D3DVIEWPORT9 vp{};
+  d->GetViewport(&vp);
+  vp.MinZ = g_band0[0], vp.MaxZ = g_band0[1];
+  d->SetViewport(&vp);
+  d->SetVertexShader(nullptr);
+  d->SetPixelShader(nullptr);
+  d->SetFVF(D3DFVF_XYZ | D3DFVF_DIFFUSE);
+  d->SetRenderState(D3DRS_ZENABLE, TRUE);
+  d->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+  d->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+  d->SetRenderState(D3DRS_LIGHTING, FALSE);
+  d->SetRenderState(D3DRS_FOGENABLE, FALSE);
+  d->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+  d->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+  d->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+  d->SetRenderState(D3DRS_COLORWRITEENABLE, 0x7);
+  d->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+  d->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
+  d->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+  d->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+  d->SetRenderState(D3DRS_SEPARATEALPHABLENDENABLE, FALSE);
+  d->SetTexture(0, nullptr);
+  d->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+  d->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+  d->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+  d->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE);
+  d->SetTextureStageState(0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
+  d->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+  d->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
+  const size_t kBatch = 3 * 20000;
+  for (size_t at = 0; at < verts.size(); at += kBatch) {
+    size_t n = verts.size() - at;
+    if (n > kBatch) n = kBatch;
+    d->DrawPrimitiveUP(D3DPT_TRIANGLELIST, (UINT)(n / 3), &verts[at], sizeof(V));
+  }
+  sb->Apply();
+  sb->Release();
+  g_internal = false;
+  g_meshDrawn = true;
 }
 
 HRESULT STDMETHODCALLTYPE hkReset(IDirect3DDevice9* d, D3DPRESENT_PARAMETERS* pp) {
@@ -497,6 +860,9 @@ bool ensureDevice() {
     g_rt = nullptr, g_rtSurf = nullptr, g_rtSize = 0;
     g_slopeTex = g_bandTex = nullptr;
     g_sbTex = g_sbTexSave = g_sbDecal = g_sbDecalSave = nullptr;
+    g_vs = nullptr, g_ps = nullptr, g_decl = nullptr;
+    for (auto& sub : g_subs) sub = DepthSub{};
+    g_nSubs = 0, g_bbW = g_bbH = 0;
     g_declHasNormal.clear();
   }
   g_dev = dev;
@@ -504,7 +870,9 @@ bool ensureDevice() {
   if (!g_codeHooked && !g_hookFailed) {
     void** vtbl = *reinterpret_cast<void***>(dev);
     bool ok = hookCode(vtbl, kVtDIP, (void*)&hkDIP, (void**)&oDIP, "DrawIndexedPrimitive") &&
-              hookCode(vtbl, kVtReset, (void*)&hkReset, (void**)&oReset, "Reset");
+              hookCode(vtbl, kVtReset, (void*)&hkReset, (void**)&oReset, "Reset") &&
+              hookCode(vtbl, kVtSetDS, (void*)&hkSetDS, (void**)&oSetDS, "SetDepthStencilSurface") &&
+              hookCode(vtbl, kVtGetDS, (void*)&hkGetDS, (void**)&oGetDS, "GetDepthStencilSurface");
     g_codeHooked = ok;
     g_hookFailed = !ok;
     logf("decals: device %p, draw function hooked: %s", (void*)dev, ok ? "yes" : "NO");
@@ -516,28 +884,48 @@ int __fastcall hkRenderWorld(void* self, void* edx) {
   if (g_inWorld) return oRenderWorld(self, edx);
   g_redrawn = 0;
   g_note = "";
-  g_frameOn = false;
+  g_screenNote = "";
+  g_frameOn = g_screenOn = false;
+  g_screenDrawn = g_meshDrawn = false;
+  g_haveView = g_haveProj0 = g_haveProj1 = false;
+  bool shapes = g_enabled && g_haveReady && !g_ready.empty();
+  bool device = ensureDevice();
+  g_swapWanted = device && g_enabled && g_screen;
   if (!g_enabled) {
     g_note = "off";
-  } else if (!g_haveReady || g_ready.empty()) {
+  } else if (!shapes) {
     g_note = "nothing to draw";
-  } else if (!ensureDevice()) {
+  } else if (!device) {
     g_note = "the graphics device is not hooked";
-  } else if (ensureRT() && ensureBlocks()) {
+  } else if ((g_ground || g_screen) && ensureRT() && ensureBlocks()) {
     drawTexture();
-    g_frameOn = !g_dirty;
+    bool texReady = !g_dirty;
+    // Screen space runs when a readable depth buffer was bound at the end of the last frame; else the redraw
+    // stands in for it (when ground projection is on).
+    g_screenOn = texReady && g_screen && boundSub() != nullptr;
+    g_frameOn = texReady && g_ground && !g_screenOn;
   }
   g_weatherDone = false;
   g_inWorld = true;
   int r = oRenderWorld(self, edx);
   g_inWorld = false;
+  if (g_screenOn && !g_screenDrawn && !g_weatherDone) {  // no weather pass this frame: draw now
+    screenPass();
+  }
+  if (device) updateDepthSwap();
   if (g_frameOn && g_redrawn == 0 && !g_note[0]) g_note = "no world draws matched";
-  g_last = Status{g_codeHooked, g_redrawn, (int)g_ready.size(), g_frameOn && g_redrawn > 0, g_note};
+  if (g_screen && !g_screenDrawn && !g_note[0] && g_screenNote[0]) g_note = g_screenNote;
+  bool active = (g_frameOn && g_redrawn > 0) || g_screenDrawn || g_meshDrawn;
+  g_last = Status{g_codeHooked, g_redrawn, (int)g_ready.size(), active, g_note, g_screenDrawn, g_meshDrawn};
   return r;
 }
 
 void __fastcall hkWeatherRender(void* self, void* edx) {
-  if (g_inWorld) g_weatherDone = true;
+  if (g_inWorld && !g_weatherDone) {
+    if (g_screenOn) screenPass();
+    if (g_mesh3d && g_enabled && g_haveReady) meshPass();
+    g_weatherDone = true;
+  }
   oWeatherRender(self, edx);
 }
 
@@ -576,25 +964,39 @@ void begin(double cx, double cy, double half, double zMid, double zBand) {
   g_bx0 = cx - half, g_by0 = cy - half, g_bSize = half * 2, g_bzMid = zMid, g_bzBand = zBand;
 }
 
+float g_curZ[3] = {0, 0, 0};  // heights for the triangles being added
+
 void tri3(const float x[3], const float y[3], uint32_t c0, uint32_t c1, uint32_t c2) {
   if (((c0 | c1 | c2) >> 24) == 0 || g_building.size() >= 200000) return;
   Tri t;
   memcpy(t.x, x, sizeof t.x);
   memcpy(t.y, y, sizeof t.y);
+  memcpy(t.z, g_curZ, sizeof t.z);
   t.argb[0] = c0, t.argb[1] = c1, t.argb[2] = c2;
   g_building.push_back(t);
 }
 
-void quad(const float qx[4], const float qy[4], const uint32_t c[4]) {
+// A quad whose corners 0, 3 are at height za and 1, 2 at zb... set per corner through qz.
+void quad(const float qx[4], const float qy[4], const float qz[4], const uint32_t c[4]) {
   float ax[3] = {qx[0], qx[1], qx[2]}, ay[3] = {qy[0], qy[1], qy[2]};
   float bx[3] = {qx[0], qx[2], qx[3]}, by[3] = {qy[0], qy[2], qy[3]};
+  g_curZ[0] = qz[0], g_curZ[1] = qz[1], g_curZ[2] = qz[2];
   tri3(ax, ay, c[0], c[1], c[2]);
+  g_curZ[0] = qz[0], g_curZ[1] = qz[2], g_curZ[2] = qz[3];
   tri3(bx, by, c[0], c[2], c[3]);
 }
 
-void tri(const float x[3], const float y[3], uint32_t argb) { tri3(x, y, argb, argb, argb); }
+void tri(const float x[3], const float y[3], uint32_t argb) {
+  g_curZ[0] = g_curZ[1] = g_curZ[2] = (float)g_bzMid;
+  tri3(x, y, argb, argb, argb);
+}
 
-void line(float x1, float y1, float x2, float y2, float width, uint32_t argb) {
+void triZ(const float x[3], const float y[3], const float z[3], uint32_t argb) {
+  g_curZ[0] = z[0], g_curZ[1] = z[1], g_curZ[2] = z[2];
+  tri3(x, y, argb, argb, argb);
+}
+
+void lineZ(float x1, float y1, float z1, float x2, float y2, float z2, float width, uint32_t argb) {
   float dx = x2 - x1, dy = y2 - y1;
   float len = std::sqrt(dx * dx + dy * dy);
   if (len < 1e-4f || !(width > 0)) return;
@@ -611,10 +1013,15 @@ void line(float x1, float y1, float x2, float y2, float width, uint32_t argb) {
     float o0 = k[band], o1 = k[band + 1];
     float qx[4] = {ax + ux * o0, ax + ux * o1, bx + ux * o1, bx + ux * o0};
     float qy[4] = {ay + uy * o0, ay + uy * o1, by + uy * o1, by + uy * o0};
+    float qz[4] = {z1, z1, z2, z2};
     uint32_t c0 = band == 0 ? clear : argb, c1 = band == 2 ? clear : argb;
     uint32_t c[4] = {c0, c1, c1, c0};
-    quad(qx, qy, c);
+    quad(qx, qy, qz, c);
   }
+}
+
+void line(float x1, float y1, float x2, float y2, float width, uint32_t argb) {
+  lineZ(x1, y1, (float)g_bzMid, x2, y2, (float)g_bzMid, width, argb);
 }
 
 void end() {
@@ -634,6 +1041,12 @@ void clear() {
 bool set(const char* name, double v) {
   if (!_stricmp(name, "enabled")) {
     g_enabled = v != 0;
+  } else if (!_stricmp(name, "ground")) {
+    g_ground = v != 0;
+  } else if (!_stricmp(name, "screen")) {
+    g_screen = v != 0;
+  } else if (!_stricmp(name, "mesh3d")) {
+    g_mesh3d = v != 0;
   } else if (!_stricmp(name, "size")) {
     int s = v >= 3072 ? 4096 : v >= 1536 ? 2048 : v >= 768 ? 1024 : 512;
     g_wantSize = s;
@@ -652,6 +1065,9 @@ bool set(const char* name, double v) {
 
 bool get(const char* name, double& v) {
   if (!_stricmp(name, "enabled")) v = g_enabled ? 1 : 0;
+  else if (!_stricmp(name, "ground")) v = g_ground ? 1 : 0;
+  else if (!_stricmp(name, "screen")) v = g_screen ? 1 : 0;
+  else if (!_stricmp(name, "mesh3d")) v = g_mesh3d ? 1 : 0;
   else if (!_stricmp(name, "size")) v = g_wantSize;
   else if (!_stricmp(name, "slopeLo")) v = g_slopeLo;
   else if (!_stricmp(name, "slopeHi")) v = g_slopeHi;

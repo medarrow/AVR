@@ -15,7 +15,7 @@
 
 AVR = {}
 local AVR = AVR
-AVR.version = "1.2.0"
+AVR.version = "1.3.0"
 
 local sin, cos, tan, abs, sqrt, floor = math.sin, math.cos, math.tan, math.abs, math.sqrt, math.floor
 local PI = math.pi
@@ -753,16 +753,17 @@ end
 
 -- Ground decals (avr.dll): while a frame is built for them, shapes go to
 -- the DLL as map triangles instead of screen textures. See AVR:OnFrame.
-local decalMode = false
+local decalMode = false -- shapes go to the DLL
+local draw2D = true      -- shapes are also drawn as the 2D overlay
 local DecalLine, DecalTri
 local DECAL_WIDTH = 0.1 -- yards per unit of line width
 
 -- A line between two world points, in the current colour and width.
 local function Line3D(x1, y1, z1, x2, y2, z2)
 	if decalMode then
-		DecalLine(x1, y1, x2, y2, lineW * DECAL_WIDTH, colR, colG, colB, colA)
-		return
+		DecalLine(x1, y1, z1, x2, y2, z2, lineW * DECAL_WIDTH, colR, colG, colB, colA)
 	end
+	if not draw2D then return end
 	local dx, dy, dz = x1 - camX, y1 - camY, z1 - camZ
 	local za = dx * fX + dy * fY + dz * fZ
 	local xa = dx * rX + dy * rY + dz * rZ
@@ -789,9 +790,9 @@ local tvx, tvy, tvz = {}, {}, {}
 local osx, osy = {}, {}
 local function Tri3D(x1, y1, z1, x2, y2, z2, x3, y3, z3)
 	if decalMode then
-		DecalTri(x1, y1, x2, y2, x3, y3, colR, colG, colB, fillA)
-		return
+		DecalTri(x1, y1, z1, x2, y2, z2, x3, y3, z3, colR, colG, colB, fillA)
 	end
+	if not draw2D then return end
 	local dx, dy, dz = x1 - camX, y1 - camY, z1 - camZ
 	tvz[1] = dx * fX + dy * fY + dz * fZ
 	tvx[1] = dx * rX + dy * rY + dz * rZ
@@ -973,18 +974,55 @@ function AVR:HasWork()
 	return false
 end
 
---[[ Whether this frame's shapes go to avr.dll as ground decals. The DLL
-	reports on the previous frame: when it had shapes but drew none (no
-	device hook, an unknown renderer), AVR goes back to screen drawing after
-	a few frames and says why once.
+--[[ Drawing modes. With avr.dll, three can be switched on and off:
+	- ground projection (settings.ground, on by default): the DLL redraws
+	  terrain and buildings with the shapes on them;
+	- screen space (settings.screen, off by default): one full-screen pass that
+	  puts them on everything, props too, but needs Multisampling at 1x; while
+	  it runs, ground projection stands down;
+	- the mesh (settings.mesh): "2d" draws the shapes on top of the picture as
+	  before, "3d" has the DLL draw them flat at their own height, hidden by
+	  what is in front, "off" not at all. "auto" (the default) is 2D only when
+	  neither projection is on.
+	The DLL reports on the previous frame: when it had shapes but drew nothing
+	(no device hook, an unknown renderer), AVR goes back to the 2D mesh after
+	half a second and says why once.
 ]]
 local DECAL_HALF = 128 -- yards from the player covered by the decal texture
 local decalMisses = 0
+local dllSent = {}
 
-function AVR:UsingDecals()
+function AVR:HasDLL()
 	local d = AVRDecals
-	return type(d) == "table" and type(d.Begin) == "function" and self.settings.decals ~= false
-		and not self.decalFailed
+	return type(d) == "table" and type(d.Begin) == "function" and type(d.Line3) == "function"
+end
+
+-- What draws this frame: projections on, mesh mode ("2d", "3d", "off"), and
+-- whether the DLL gets the shapes.
+function AVR:DrawModes()
+	local s = self.settings
+	local dll = self:HasDLL() and not self.decalFailed
+	local ground = dll and s.ground ~= false
+	local screen = dll and s.screen == true
+	local mesh = s.mesh or "auto"
+	if mesh == "auto" then mesh = (ground or screen) and "off" or "2d" end
+	if mesh == "3d" and not dll then mesh = "2d" end
+	if self.decalFailed and mesh == "off" then mesh = "2d" end
+	return ground, screen, mesh, dll and (ground or screen or mesh == "3d")
+end
+
+-- Kept for /avr status and other callers.
+function AVR:UsingDecals()
+	local ground, screen = self:DrawModes()
+	return ground or screen
+end
+
+local function SendToggle(name, on)
+	local v = on and 1 or 0
+	if dllSent[name] ~= v then
+		AVRDecals.Set(name, v)
+		dllSent[name] = v
+	end
 end
 
 function AVR:CheckDecals()
@@ -994,7 +1032,7 @@ function AVR:CheckDecals()
 		if decalMisses > 30 then
 			self.decalFailed = true
 			AVRDecals.Clear()
-			self:Print("Ground drawing is off (" .. tostring(note) .. "); drawing on top of the world instead.")
+			self:Print("avr.dll drew nothing (" .. tostring(note) .. "); drawing on top of the world instead. /avr ground, /avr screen or /avr mesh tries again.")
 		end
 	else
 		decalMisses = 0
@@ -1008,11 +1046,19 @@ function AVR:OnFrame()
 	if not work then
 		C.ok, C.err, C.idle = false, nil, true
 	end
-	local decals = self:UsingDecals()
+	local ground, screen, mesh, decals = self:DrawModes()
 	if decals then
 		self:CheckDecals()
-		decals = not self.decalFailed
+		ground, screen, mesh, decals = self:DrawModes()
 	end
+	if self:HasDLL() then
+		dllSent = AVRDecals.dllSent == dllSent and dllSent or {} -- a /reload of the DLL's table resends
+		AVRDecals.dllSent = dllSent
+		SendToggle("ground", ground)
+		SendToggle("screen", screen)
+		SendToggle("mesh3d", mesh == "3d")
+	end
+	draw2D = mesh == "2d"
 	if self.decalsShown and (not decals or not work) then
 		AVRDecals.Clear()
 		self.decalsShown = nil
@@ -1020,7 +1066,7 @@ function AVR:OnFrame()
 	if work and self:UpdateCamera() then
 		if decals then
 			local d = AVRDecals
-			DecalLine, DecalTri = d.Line, d.Tri
+			DecalLine, DecalTri = d.Line3, d.Tri3
 			d.Begin(C.px, C.py, DECAL_HALF, C.pz, self.settings.decalBand or 25)
 			decalMode = true
 		end

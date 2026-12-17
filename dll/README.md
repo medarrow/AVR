@@ -3,7 +3,12 @@
 AVR's helper DLL for the WoW 1.12.1 (build 5875) client. Up to version 1.1.0 it was called `CamInfo.dll`. It does two things:
 
 - **Camera:** it gives Lua the game's live camera. AVR uses it to put its drawings exactly where the game renders the world. Without it, AVR estimates the camera from the saved-view cvars. That estimate can't see collision, smoothing, or the extra look-down at long zoom.
-- **Ground drawing:** it draws AVR's shapes onto the terrain and buildings themselves, so they follow slopes and stairs and go behind units and walls. Without it, AVR draws on top of the world.
+- **Drawing in the world:** it draws AVR's shapes into the 3D scene in three ways, each of which can be switched on and off:
+  - **ground projection:** onto terrain and buildings, so they follow slopes and stairs and go behind units and walls. Works with multisampling.
+  - **screen space:** onto everything on screen, props and trees too, from the depth buffer. Needs Multisampling at 1x; while it runs, ground projection stands down.
+  - **3D mesh:** as flat geometry at the shapes' own height, hidden by whatever is in front, the ground included.
+
+  Without the DLL, AVR draws on top of the picture (the 2D mesh).
 
 It doesn't change anything else in the game.
 
@@ -13,10 +18,10 @@ It doesn't change anything else in the game.
 2. Add the line `avr.dll` to `dlls.txt` (VanillaFixes). If `dlls.txt` still has `CamInfo.dll`, remove that line. `deploy.cmd` does all of this.
 3. Restart the game.
 
-`/avr status` then shows `camera: avr.dll` and `ground drawing: on`.
+`/avr status` then shows `camera: avr.dll` and what is drawing.
 
+- `/avr ground on|off`, `/avr screen on|off` and `/avr mesh 2d|3d|off|auto` switch the modes, as do the checkboxes and the Mesh button at the bottom of the `/avr` window. `/avr drawing` reports what the DLL drew last frame.
 - `/avr caminfo off` makes AVR ignore the DLL's camera; `on` uses it again.
-- `/avr ground off` draws on top of the world instead; `on` draws on the ground again. `/avr ground` on its own reports what the DLL drew last frame.
 
 ## Lua API: camera
 
@@ -48,10 +53,11 @@ The global table `AVRDecals` takes shapes in map coordinates (the `UnitPosition`
 | `AVRDecals.Begin(cx, cy, half, zMid, zBand)` | starts a new set covering the square `cx ± half`, `cy ± half` (yards); only surfaces at heights `zMid ± zBand` get the shapes |
 | `AVRDecals.Tri(x1, y1, x2, y2, x3, y3, r, g, b, a)` | a filled triangle; colours from 0 to 1 |
 | `AVRDecals.Line(x1, y1, x2, y2, width, r, g, b, a)` | a line `width` yards wide, with soft edges |
+| `AVRDecals.Tri3(x1, y1, z1, x2, y2, z2, x3, y3, z3, r, g, b, a)`, `Line3(x1, y1, z1, x2, y2, z2, width, r, g, b, a)` | the same with heights, which the 3D mesh uses (the projections ignore them) |
 | `AVRDecals.End()` | shows the set |
 | `AVRDecals.Clear()` | shows nothing |
-| `AVRDecals.Status()` | `hooked, redrawn, tris, active, note` for the last frame: whether the draw hook is in, how many world draws got the shapes, how many triangles there were, whether they were shown, and why not |
-| `AVRDecals.Set(name, value)`, `Get(name)` | `enabled` (0/1); `size`, the texture size, 512 to 4096 (default 2048); `slopeLo` and `slopeHi`, the range of `normal.up` over which steep surfaces fade out (default 0.55 to 0.75) |
+| `AVRDecals.Status()` | `hooked, redrawn, tris, active, note, screen, mesh` for the last frame: whether the draw hook is in, how many world draws got the ground projection, how many triangles there were, whether anything was shown, why not, whether the screen-space pass ran, and whether the 3D mesh was drawn |
+| `AVRDecals.Set(name, value)`, `Get(name)` | `enabled`, `ground` (default 1), `screen` (default 0), `mesh3d` (default 0): 0 or 1. `size`, the texture size, 512 to 4096 (default 2048). `slopeLo` and `slopeHi`, the range of `normal.up` over which steep surfaces fade out (default 0.55 to 0.75) |
 
 How it's drawn:
 
@@ -64,6 +70,15 @@ How it's drawn:
 4. Fog and lighting are off for the redraw, so the shapes keep their colours.
 
 This works with multisampling. Units, trees and props are drawn with vertex shaders and don't get the shapes. This is the "redraw" method of SeasonFX; the two mods' draw hooks chain.
+
+**Screen space** swaps the game's screen-sized depth buffers for readable INTZ ones at the end of a frame (as SeasonFX and wowatmos do), so it starts one frame after it is switched on. After the opaque world, one full-screen pixel shader (`shaders/decal_ps.hlsl`) does three things:
+1. It rebuilds each pixel's map position from depth, with the view and the projections of the world draws. The game draws the world and the far terrain in two depth bands.
+2. It looks up the same top-down texture there.
+3. It fades steep surfaces (with a normal from the position's screen derivatives) and heights outside the band.
+
+With multisampling on, the depth buffer can't be read, so ground projection is used instead when it is on. If another mod already made the depth buffer readable, avr.dll leaves it alone, and then its own pass may not run.
+
+**3D mesh** draws the triangles with their heights after the opaque world, with the world draws' view and projection, depth-tested (`LESSEQUAL`) without writing depth. They are lifted 0.04 yards above their height.
 
 ## How it works
 

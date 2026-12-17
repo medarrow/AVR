@@ -297,7 +297,7 @@ end
 local function CreateGUI()
 	gui = CreateFrame("Frame", "AVRGui", UIParent)
 	gui:SetWidth(WIDTH)
-	gui:SetHeight(520)
+	gui:SetHeight(560)
 	gui:SetPoint("CENTER", UIParent, "CENTER", 0, 0)
 	gui:SetFrameStrata("DIALOG")
 	gui:SetBackdrop({
@@ -452,6 +452,33 @@ local function CreateGUI()
 		AVR.settings.yawSign = -(AVR.settings.yawSign or 1)
 	end)
 	swap:SetPoint("LEFT", auto, "RIGHT", 4, 0)
+
+	-- drawing modes (avr.dll)
+	gui.ground = Check(gui, "Ground projection", function()
+		if this:GetChecked() then AVR.settings.ground = nil else AVR.settings.ground = false end
+		AVR.decalFailed = nil
+		AVR:RefreshGUI()
+	end)
+	gui.ground:SetPoint("TOPLEFT", gui, "TOPLEFT", 14, -512)
+	gui.screen = Check(gui, "Screen space", function()
+		AVR.settings.screen = this:GetChecked() and true or nil
+		AVR.decalFailed = nil
+		AVR:RefreshGUI()
+	end)
+	gui.screen:SetPoint("TOPLEFT", gui, "TOPLEFT", 150, -512)
+	local meshOrder = { auto = "2d", ["2d"] = "3d", ["3d"] = "off", off = "auto" }
+	gui.mesh = Button(gui, "Mesh: Auto", 96, function()
+		local s = AVR.settings
+		local nxt = meshOrder[s.mesh or "auto"] or "auto"
+		s.mesh = nxt ~= "auto" and nxt or nil
+		AVR.decalFailed = nil
+		AVR:RefreshGUI()
+	end)
+	gui.mesh:SetPoint("TOPLEFT", gui, "TOPLEFT", 276, -513)
+	gui.drawNote = gui:CreateFontString(nil, "ARTWORK", "GameFontDisableSmall")
+	gui.drawNote:SetPoint("TOPLEFT", gui, "TOPLEFT", 18, -538)
+	gui.drawNote:SetWidth(WIDTH - 36)
+	gui.drawNote:SetJustifyH("LEFT")
 end
 
 function AVR:RefreshGUI()
@@ -462,6 +489,17 @@ function AVR:RefreshGUI()
 	if selected and selected > n then selected = nil end
 
 	gui.enable:SetChecked(self.settings.enabled and 1 or nil)
+	do
+		local s = self.settings
+		local dll = self:HasDLL()
+		gui.ground:SetChecked(s.ground ~= false and 1 or nil)
+		gui.screen:SetChecked(s.screen and 1 or nil)
+		local labels = { auto = "Mesh: Auto", ["2d"] = "Mesh: 2D", ["3d"] = "Mesh: 3D", off = "Mesh: Off" }
+		gui.mesh:SetText(labels[s.mesh or "auto"])
+		if dll then gui.ground:Enable() gui.screen:Enable() else gui.ground:Disable() gui.screen:Disable() end
+		gui.drawNote:SetText(dll and ("Drawing now: " .. self:DrawingSummary())
+			or "Ground projection, screen space and the 3D mesh need avr.dll.")
+	end
 	gui.sceneName:SetText(scene.name .. "  (" .. self.db.current .. "/" .. getn(self.db.scenes) .. ")")
 	gui.visible:SetChecked(scene.visible and 1 or nil)
 	if self.cam.ok or self.cam.idle or not self.settings.enabled then
@@ -533,9 +571,38 @@ local help = {
 	"/avr receive on | off - accept or ignore scenes shared by others",
 	"/avr height <yd|auto>, fov <deg|auto>, yawsign, pitchsign, width <n> - calibration",
 	"/avr caminfo on | off - use avr.dll's live camera when it is loaded",
-	"/avr ground on | off - draw on the ground itself with avr.dll (off: on top of the world)",
+	"/avr ground on | off - ground projection: marks on terrain and buildings (avr.dll)",
+	"/avr screen on | off - screen space: marks on everything, props too (avr.dll, Multisampling 1x)",
+	"/avr mesh 2d | 3d | off | auto - the marks as lines on top (2d) or in the world (3d)",
+	"/avr drawing - what avr.dll drew last frame",
 	"/avr status - what the camera maths is seeing",
 }
+
+function AVR:DrawingSummary()
+	local ground, screen, mesh = self:DrawModes()
+	local t = {}
+	if ground then tinsert(t, "ground projection") end
+	if screen then tinsert(t, "screen space") end
+	if mesh ~= "off" then tinsert(t, string.upper(mesh) .. " mesh") end
+	return getn(t) > 0 and table.concat(t, " + ") or "nothing"
+end
+
+function AVR:PrintDrawing()
+	local s = self.settings
+	self:Print("Drawing: " .. self:DrawingSummary() .. " (ground " .. (s.ground == false and "off" or "on")
+		.. ", screen " .. (s.screen and "on" or "off") .. ", mesh " .. (s.mesh or "auto") .. ")")
+	local d = AVRDecals
+	if not self:HasDLL() then
+		self:Print("avr.dll is not loaded: only the 2D mesh is available.")
+	elseif self.decalFailed then
+		self:Print("avr.dll drew nothing; using the 2D mesh. Change a mode to try again.")
+	else
+		local _, redrawn, tris, _, note, scr, msh = d.Status()
+		self:Print(string.format("Last frame: %d triangles; ground projection on %d world draws%s%s%s",
+			tris or 0, redrawn or 0, scr and ", screen space drawn" or "", msh and ", 3D mesh drawn" or "",
+			(note and note ~= "") and (" (" .. note .. ")") or ""))
+	end
+end
 
 SLASH_AVR1 = "/avr"
 SlashCmdList["AVR"] = function(msg)
@@ -601,18 +668,18 @@ SlashCmdList["AVR"] = function(msg)
 		s.fov = tonumber(args[1])
 		AVR:Print("Vertical FoV: " .. (s.fov and (s.fov .. " deg") or "auto"))
 		AVR:Changed()
-	elseif cmd == "ground" then
+	elseif cmd == "ground" or cmd == "screen" or cmd == "mesh" or cmd == "drawing" then
 		local v = string.lower(args[1] or "")
-		if v == "on" then s.decals = nil; AVR.decalFailed = nil elseif v == "off" then s.decals = false end
-		local d = AVRDecals
-		if type(d) ~= "table" then
-			AVR:Print("Ground drawing needs avr.dll (not loaded).")
-		else
-			local hooked, redrawn, tris, active, note = d.Status()
-			AVR:Print(string.format("Ground drawing: %s; last frame: %d shapes, %d world draws, %s%s",
-				s.decals == false and "off" or (AVR.decalFailed and "failed" or "on"), tris or 0, redrawn or 0,
-				active and "shown" or "not shown", (note and note ~= "") and (" (" .. note .. ")") or ""))
+		if cmd == "ground" and (v == "on" or v == "off") then
+			if v == "off" then s.ground = false else s.ground = nil end
+		elseif cmd == "screen" and (v == "on" or v == "off") then
+			s.screen = v == "on" or nil
+		elseif cmd == "mesh" and (v == "2d" or v == "3d" or v == "off" or v == "auto") then
+			s.mesh = v ~= "auto" and v or nil
 		end
+		if cmd ~= "drawing" then AVR.decalFailed = nil end
+		AVR:PrintDrawing()
+		AVR:RefreshGUI()
 		AVR:Changed()
 	elseif cmd == "caminfo" then
 		local v = string.lower(args[1] or "")
@@ -640,7 +707,7 @@ SlashCmdList["AVR"] = function(msg)
 			.. ((UnitPosition or capi) and "" or "MISSING")
 			.. ", facing: " .. (c.facingSource or "none")
 			.. ", camera: " .. (AVR:UsingCamInfo() and ("avr.dll " .. tostring(CamInfo.Version)) or "saved view")
-			.. ", ground drawing: " .. (AVR:UsingDecals() and "on" or "off")
+			.. ", drawing: " .. AVR:DrawingSummary()
 			.. ", view cvars: " .. (AVR.viewSuffix and ("camera*" .. AVR.viewSuffix)
 				or (AVR.viewGuess and ("camera*" .. AVR.viewGuess .. " (unconfirmed - move the camera)") or "none")))
 		if c.ok then

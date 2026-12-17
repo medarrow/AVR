@@ -40,9 +40,18 @@ Each release also has `avr.dll`, AVR's helper DLL (called `CamInfo.dll` up to AV
   turns. The DLL gives AVR the camera the game renders with; without it AVR
   estimates the camera from the saved-view cvars, which miss wall collision and
   smoothing, and marks drift a few yards.
-- **Marks are drawn on the ground itself**, not on top of the picture: they follow
-  slopes, stairs and rooftops, and units, walls and trees in front of them hide
-  them. This works with multisampling.
+- **Marks are drawn in the world**, not on top of the picture. Three modes can be
+  switched at the bottom of the `/avr` window or with slash commands:
+  - **Ground projection** (on by default, `/avr ground on|off`): marks on terrain and
+    buildings. They follow slopes, stairs and rooftops, and units, walls and trees
+    in front of them hide them. Works with multisampling.
+  - **Screen space** (off by default, `/avr screen on|off`): marks on everything on
+    screen, trees, rocks and props too. Needs Multisampling at 1x (Video >
+    Display). While it runs, ground projection waits.
+  - **Mesh** (`/avr mesh 2d|3d|off|auto`): **2D** draws the marks on top of the
+    picture, as without the DLL. **3D** draws them flat at their own height, hidden
+    by whatever is in front, the ground included. **Auto** (the default) uses 2D
+    only when neither projection is on.
 
 To install it:
 
@@ -52,7 +61,7 @@ To install it:
 3. Restart the game. `/avr status` shows `camera: avr.dll` and
    `ground drawing: on`.
 
-`/avr ground off` draws on top of the world instead, and `/avr caminfo off` stops
+`/avr drawing` reports what the DLL drew last frame, and `/avr caminfo off` stops
 using the DLL's camera. The DLL's source and Lua API are in [dll/](dll/README.md).
 
 ## Usage
@@ -121,14 +130,16 @@ give.
 
 ## Limitations
 
-- With avr.dll's ground drawing:
-  - marks go on terrain and buildings, not on trees, rocks or other props;
-  - they cover up to 128 yards around you, and only surfaces within 25 yards above
-    or below you;
-  - they fade out on surfaces steeper than about 55 degrees.
-- Without avr.dll, or with `/avr ground off`: everything is drawn on top of the
-  world, so marks show through walls and units. Marks are flat and look best on
-  flat ground; slopes and stairs throw them off.
+- Ground projection and screen space:
+  - cover up to 128 yards around you, and only surfaces within 25 yards above or
+    below you;
+  - project straight down, so in screen space a branch over a mark gets it too;
+  - fade out on surfaces steeper than about 55 degrees.
+- Ground projection draws on terrain and buildings only, not on trees, rocks or
+  other props.
+- The 2D mesh (and everything without avr.dll) is drawn on top of the world, so
+  marks show through walls and units. They are flat and look best on flat
+  ground; slopes and stairs throw them off.
 - Without avr.dll: when a wall pushes the camera in, marks drift until the camera
   is free again. To read the camera, AVR saves the live view into **view slot 5**
   every frame while it is drawing, so anything you saved in view 5 yourself is

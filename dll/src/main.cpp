@@ -27,10 +27,13 @@
 //       (cx +- half, cy +- half yards) and the heights that take them (zMid +- zBand)
 //   AVRDecals.Tri(x1, y1, x2, y2, x3, y3, r, g, b, a)    a filled triangle (map x/y, colour 0..1)
 //   AVRDecals.Line(x1, y1, x2, y2, width, r, g, b, a)    a line, width in yards
+//   AVRDecals.Tri3(x1, y1, z1, x2, y2, z2, x3, y3, z3, r, g, b, a) / Line3(x1, y1, z1, x2, y2, z2, width,
+//       r, g, b, a)   the same with heights, for the 3D mesh
 //   AVRDecals.End()      shows the set from the next frame on (until the next End or Clear)
 //   AVRDecals.Clear()    no shapes
-//   AVRDecals.Status()   -> hooked, redrawn, tris, active, note: whether the last frame drew them
-//   AVRDecals.Set(name, value) / Get(name)   "enabled", "size" (texture 512..4096), "slopeLo", "slopeHi"
+//   AVRDecals.Status()   -> hooked, redrawn, tris, active, note, screen, mesh: what the last frame drew
+//   AVRDecals.Set(name, value) / Get(name)   "enabled", "ground", "screen", "mesh3d" (0/1), "size" (texture
+//       512..4096), "slopeLo", "slopeHi"
 //
 // Like UnitXP_SP3, SuperWoW and SeasonFX, it turns off the client's "Lua C functions must be inside WoW.exe"
 // check (0x42A320) so Lua can call it. Hooks of DLLs that do the same chain.
@@ -256,6 +259,20 @@ int __fastcall dLine(void* L) {
   return 0;
 }
 
+int __fastcall dTri3(void* L) {
+  float x[3] = {(float)num(L, 1), (float)num(L, 4), (float)num(L, 7)};
+  float y[3] = {(float)num(L, 2), (float)num(L, 5), (float)num(L, 8)};
+  float z[3] = {(float)num(L, 3), (float)num(L, 6), (float)num(L, 9)};
+  avr::decals::triZ(x, y, z, colourAt(L, 10));
+  return 0;
+}
+
+int __fastcall dLine3(void* L) {
+  avr::decals::lineZ((float)num(L, 1), (float)num(L, 2), (float)num(L, 3), (float)num(L, 4), (float)num(L, 5),
+                     (float)num(L, 6), (float)num(L, 7), colourAt(L, 8));
+  return 0;
+}
+
 int __fastcall dEnd(void*) {
   avr::decals::end();
   return 0;
@@ -273,7 +290,9 @@ int __fastcall dStatus(void* L) {
   pPushNumber(L, s.tris);
   pPushBoolean(L, s.active);
   pPushString(L, s.note ? s.note : "");
-  return 5;
+  pPushBoolean(L, s.screen);
+  pPushBoolean(L, s.mesh);
+  return 7;
 }
 
 int __fastcall dSet(void* L) {
@@ -293,7 +312,7 @@ int __fastcall dGet(void* L) {
 }
 
 const LuaReg kDecalFunctions[] = {
-    {"Begin", &dBegin}, {"Tri", &dTri},       {"Line", &dLine}, {"End", &dEnd},
+    {"Begin", &dBegin}, {"Tri", &dTri},       {"Line", &dLine}, {"Tri3", &dTri3}, {"Line3", &dLine3}, {"End", &dEnd},
     {"Clear", &dClear}, {"Status", &dStatus}, {"Set", &dSet},   {"Get", &dGet},
     {nullptr, nullptr},
 };
