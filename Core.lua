@@ -15,7 +15,7 @@
 
 AVR = {}
 local AVR = AVR
-AVR.version = "1.3.0"
+AVR.version = "1.4.0"
 
 local sin, cos, tan, abs, sqrt, floor = math.sin, math.cos, math.tan, math.abs, math.sqrt, math.floor
 local PI = math.pi
@@ -42,7 +42,10 @@ local defaults = {
 	maxDistance = 200, -- yards; pinned marks further away are skipped
 	yawSign = 1,
 	pitchSign = 1,
-	share = "ask",     -- ask / never
+	share = "auto",    -- drawings shared by others: auto / ask / never
+	lock = false,      -- as raid leader: only you may share drawings
+	lockAssists = false, -- ... and your assists
+	markerIcons = true, -- raid marker icons above their ground circles
 	-- pivotHeight, fov: nil = automatic
 }
 
@@ -86,6 +89,7 @@ AVR.temps = {}     -- unsaved, timed meshes (API / tools)
 	defaults = { radius = 8, ... },
 	fields   = { { key = "radius", label = "Radius", kind = "number" }, ... },
 	absolute = true,   -- mesh carries its own world coordinates (no anchor)
+	alwaysFollow = true, -- always turns with the unit's facing (no Follow facing box)
 	Draw     = function(m, x, y, z, facing) end,
 	Summary  = function(m) return "8 yd" end,
 } ]]
@@ -168,6 +172,7 @@ end
 -- The options window hooks this to refresh itself.
 function AVR:Changed()
 	if self.RefreshGUI then self:RefreshGUI() end
+	if self.SceneChanged then self:SceneChanged() end
 end
 
 -------------------------------------------------------------------------------
@@ -479,13 +484,13 @@ end
 
 -- Tangent of half the vertical view angle for the client's field of view
 -- (CamInfo's fov) and aspect ratio: the client's vertical angle is
--- fov / sqrt(1 + aspect^2). Checked in game with CamInfo.dll and SuperWoW's
+-- fov / sqrt(1 + aspect^2). Checked in game with avr.dll and SuperWoW's
 -- CursorPosition.
 local function TanHalfV(fov, aspect)
 	return tan(fov * 0.5 / sqrt(1 + aspect * aspect))
 end
 
---[[ The live camera from CamInfo.dll (shipped in AVR's CamInfo folder):
+--[[ The live camera from avr.dll (its CamInfo table; AVR's dll folder):
 	position, forward, right and up as the game renders them, after
 	collision, smoothing and UnitXP_SP3's offsets. The matrix's "right" row
 	points to the screen's left, so it is negated. Returns true when the
@@ -597,13 +602,43 @@ function AVR:WorldToScreen(x, y, z)
 		halfH + (dx * uX + dy * uY + dz * uZ) / zc * pScale
 end
 
--- World position under the mouse cursor on the plane at height z.
-function AVR:CursorToWorld(z)
+-- World traces through avr.dll 2.2+ (terrain and buildings, WMO instances
+-- included). Without it: HasTrace is false and Ground returns nil.
+function AVR:HasTrace()
+	return type(CamInfo) == "table" and type(CamInfo.Ground) == "function" and type(CamInfo.Trace) == "function"
+end
+
+-- Height of the first surface straight down from zTop to zBottom, or nil.
+function AVR:Ground(x, y, zTop, zBottom)
+	if not self:HasTrace() then return nil end
+	return CamInfo.Ground(x, y, zTop, zBottom)
+end
+
+-- First surface on a segment: x, y, z, fraction; nil when nothing is hit.
+function AVR:Trace(x1, y1, z1, x2, y2, z2)
+	if not self:HasTrace() then return nil end
+	return CamInfo.Trace(x1, y1, z1, x2, y2, z2)
+end
+
+-- World position under the mouse cursor: the ground or building it points at
+-- (avr.dll 2.2+), else the point on the plane at height z.
+function AVR:CursorToWorld(z, flatOnly)
 	if not C.ok then return nil end
 	-- GetCursorPosition is unscaled; the canvas works in its own units
 	local scale = self.canvas:GetEffectiveScale()
 	local mx, my = GetCursorPosition()
-	return self:ScreenToWorld(mx / scale - C.left, my / scale - C.bottom, z or C.pz)
+	local sx, sy = mx / scale - C.left, my / scale - C.bottom
+	if not flatOnly and self:HasTrace() then
+		local xn, yn = (sx - halfW) / pScale, (sy - halfH) / pScale
+		local dx = fX + rX * xn + uX * yn
+		local dy = fY + rY * xn + uY * yn
+		local dz = fZ + rZ * xn + uZ * yn
+		local n = sqrt(dx * dx + dy * dy + dz * dz)
+		local k = 140 / n
+		local hx, hy, hz = CamInfo.Trace(camX, camY, camZ, camX + dx * k, camY + dy * k, camZ + dz * k)
+		if hx then return hx, hy, hz end
+	end
+	return self:ScreenToWorld(sx, sy, z or C.pz)
 end
 
 -------------------------------------------------------------------------------
@@ -615,9 +650,9 @@ canvas:SetAllPoints(WorldFrame)
 canvas:SetFrameStrata("BACKGROUND")
 AVR.canvas = canvas
 
-local lines, tris = {}, {}
-local nLines, nTris = 0, 0
-local shownLines, shownTris = 0, 0
+local lines, tris, icons = {}, {}, {}
+local nLines, nTris, nIcons = 0, 0, 0
+local shownLines, shownTris, shownIcons = 0, 0, 0
 
 local colR, colG, colB, colA = 1, 1, 1, 1
 local fillA = 0.3
@@ -831,6 +866,33 @@ local function Tri3D(x1, y1, z1, x2, y2, z2, x3, y3, z3)
 end
 
 function AVR:Line3D(x1, y1, z1, x2, y2, z2) Line3D(x1, y1, z1, x2, y2, z2) end
+
+-- A screen-facing picture at a world point, 'size' yards across (kept
+-- between 12 and 96 screen units). Always drawn on top, in every mode.
+function AVR:Icon(x, y, z, size, texture, l, r, t, b, cr, cg, cb, ca)
+	local dx, dy, dz = x - camX, y - camY, z - camZ
+	local zc = dx * fX + dy * fY + dz * fZ
+	if zc < NEAR then return end
+	local sx = halfW + (dx * rX + dy * rY + dz * rZ) / zc * pScale
+	local sy = halfH + (dx * uX + dy * uY + dz * uZ) / zc * pScale
+	local px = size * pScale / zc
+	if px < 12 then px = 12 elseif px > 96 then px = 96 end
+	if sx < -px or sy < -px or sx > scrW + px or sy > scrH + px then return end
+	nIcons = nIcons + 1
+	local tex = icons[nIcons]
+	if not tex then
+		tex = canvas:CreateTexture(nil, "OVERLAY")
+		icons[nIcons] = tex
+	end
+	tex:SetTexture(texture)
+	tex:SetTexCoord(l or 0, r or 1, t or 0, b or 1)
+	tex:SetVertexColor(cr or 1, cg or 1, cb or 1, ca or 1)
+	tex:ClearAllPoints()
+	tex:SetPoint("CENTER", canvas, "BOTTOMLEFT", sx, sy)
+	tex:SetWidth(px)
+	tex:SetHeight(px)
+	tex:Show()
+end
 function AVR:Tri3D(x1, y1, z1, x2, y2, z2, x3, y3, z3) Tri3D(x1, y1, z1, x2, y2, z2, x3, y3, z3) end
 
 -- Roughly: could anything within 'radius' of this point be in front of the
@@ -888,6 +950,38 @@ function AVR:Sector(x, y, z, radius, a0, a1, segs, filled)
 	Line3D(lx, ly, z, x, y, z)
 end
 
+-- A ring sector between radii r0 and r1 (r0 = 0: an ordinary sector) from
+-- angle a0 to a1; a0 == a1 - 2pi gives a full ring (donut).
+function AVR:RingSector(x, y, z, r0, r1, a0, a1, segs, filled)
+	if not self:InRange(x, y, z, r1) then return end
+	if r0 <= 0 then return self:Sector(x, y, z, r1, a0, a1, segs, filled) end
+	local span = a1 - a0
+	if span > 2 * PI then span = 2 * PI elseif span < -2 * PI then span = -2 * PI end
+	local full = abs(span) > 2 * PI - 0.001
+	segs = Segments(segs, 0)
+	if segs < 1 then
+		segs = Segments(abs(span) / (2 * PI) * 48 + 0.5, 0)
+		if segs < 2 then segs = 2 end
+	end
+	local step = span / segs
+	local c, sn = cos(a0), sin(a0)
+	local ix, iy, ox, oy = x + r0 * c, y + r0 * sn, x + r1 * c, y + r1 * sn
+	if not full then Line3D(ix, iy, z, ox, oy, z) end
+	for i = 1, segs do
+		local a = a0 + i * step
+		c, sn = cos(a), sin(a)
+		local nix, niy, nox, noy = x + r0 * c, y + r0 * sn, x + r1 * c, y + r1 * sn
+		Line3D(ix, iy, z, nix, niy, z)
+		Line3D(ox, oy, z, nox, noy, z)
+		if filled then
+			Tri3D(ix, iy, z, ox, oy, z, nox, noy, z)
+			Tri3D(ix, iy, z, nox, noy, z, nix, niy, z)
+		end
+		ix, iy, ox, oy = nix, niy, nox, noy
+	end
+	if not full then Line3D(ix, iy, z, ox, oy, z) end
+end
+
 -------------------------------------------------------------------------------
 -- Drawing meshes
 -------------------------------------------------------------------------------
@@ -901,22 +995,61 @@ function AVR:UnitFacing(unit)
 	return nil
 end
 
--- Where a mesh is right now: x, y, z, facing. nil when it cannot be placed
--- (unit not found, out of range, no position).
-function AVR:Locate(m)
-	local x, y, z, f
+-- The first anchor: x, y, z, facing (nil when it cannot be placed).
+local function Anchor1(self, m)
 	if m.unit then
 		local u = self:ResolveUnit(m.unit)
 		if not u then return nil end
-		x, y, z = self:UnitPos(u)
+		local x, y, z = self:UnitPos(u)
 		if not x or not y then return nil end
-		z = z or C.pz
-		f = m.followRotation and self:UnitFacing(u) or (m.rot or 0)
-	else
-		x, y, z, f = m.x, m.y, m.z, m.rot or 0
-		if not x or not y or not z then return nil end
-		-- pinned on another continent or in another instance
+		local def = self.types[m.type]
+		local follow = m.followRotation or (def and def.alwaysFollow)
+		return x, y, z or C.pz, follow and self:UnitFacing(u) or (m.rot or 0)
+	end
+	if not m.x or not m.y or not m.z then return nil end
+	-- pinned on another continent or in another instance
+	if m.map and C.map and m.map ~= C.map then return nil end
+	return m.x, m.y, m.z, m.rot or 0
+end
+
+-- The second anchor (unit2 / name, or a pinned x2, y2, z2): x, y, z or nil.
+function AVR:Anchor2(m)
+	if m.unit2 and m.unit2 ~= "" then
+		local u = self:ResolveUnit(m.unit2)
+		if not u then return nil end
+		local x, y, z = self:UnitPos(u)
+		if not x or not y then return nil end
+		return x, y, z or C.pz
+	end
+	if m.x2 and m.y2 then
 		if m.map and C.map and m.map ~= C.map then return nil end
+		return m.x2, m.y2, m.z2 or m.z or C.pz
+	end
+	return nil
+end
+
+--[[ Where a mesh is right now: x, y, z, facing, and the second anchor
+	(x2, y2, z2) when it has one. nil when it cannot be placed.
+
+	With a second anchor the facing is the direction from the first to the
+	second (the units' own facing is ignored) and 'center' puts the shape
+	half way between them. When the second anchor cannot be found, the mesh
+	behaves as if it had none. ox / oy move it forward / right along the
+	facing, oz up.
+]]
+function AVR:Locate(m)
+	local x, y, z, f = Anchor1(self, m)
+	if not x then return nil end
+	local x2, y2, z2 = self:Anchor2(m)
+	if x2 then
+		local def = self.types[m.type]
+		local dx, dy = x2 - x, y2 - y
+		-- shapes that always follow facing keep it; the second anchor only
+		-- serves 'center' for them
+		if dx * dx + dy * dy > 0.0001 and not (def and def.alwaysFollow) then f = math.atan2(dy, dx) end
+		if m.center then
+			x, y, z = (x + x2) * 0.5, (y + y2) * 0.5, (z + z2) * 0.5
+		end
 	end
 	local ox, oy = m.ox or 0, m.oy or 0
 	if ox ~= 0 or oy ~= 0 then
@@ -924,16 +1057,26 @@ function AVR:Locate(m)
 		x = x + cf * ox + sf * oy -- forward, then right
 		y = y + sf * ox - cf * oy
 	end
-	return x, y, z, f
+	local oz = m.oz or 0
+	return x, y, z + oz, f, x2, y2, x2 and (z2 + oz)
 end
 
--- Turns a unit-anchored mesh into one fixed to the ground where it is now.
+-- Turns a unit-anchored mesh into one fixed to the ground where it is now
+-- (both anchors, when it has two).
 function AVR:PinMesh(m)
 	self:EnsureCamera() -- for the player's height and current map
-	local x, y, z, f = self:Locate(m)
+	local x, y, z, f = Anchor1(self, m)
 	if not x then return false end
+	local x2, y2, z2 = self:Anchor2(m)
+	if m.unit and not x2 then
+		-- one anchor: keep the offsets' result, as before
+		local lx, ly, lz, lf = self:Locate(m)
+		x, y, z, f = lx, ly, lz - (m.oz or 0), lf
+		m.ox, m.oy = nil, nil
+	end
 	m.x, m.y, m.z, m.rot, m.map = x, y, z, f, C.map
-	m.unit, m.ox, m.oy, m.followRotation = nil, nil, nil, nil
+	if x2 then m.x2, m.y2, m.z2 = x2, y2, z2 end
+	m.unit, m.unit2, m.followRotation = nil, nil, nil
 	return true
 end
 
@@ -948,15 +1091,16 @@ function AVR:DrawMesh(m)
 		def.Draw(m)
 		return
 	end
-	local x, y, z, f = self:Locate(m)
+	local x, y, z, f, x2, y2, z2 = self:Locate(m)
 	if not x then return end
-	def.Draw(m, x, y, z, f)
+	def.Draw(m, x, y, z, f, x2, y2, z2)
 end
 
 local function HideUnused()
 	for i = nLines + 1, shownLines do lines[i]:Hide() end
 	for i = nTris + 1, shownTris do tris[i]:Hide() end
-	shownLines, shownTris = nLines, nTris
+	for i = nIcons + 1, shownIcons do icons[i]:Hide() end
+	shownLines, shownTris, shownIcons = nLines, nTris, nIcons
 end
 
 -- Anything to draw this frame? With nothing, the camera is left alone: no
@@ -964,6 +1108,7 @@ end
 function AVR:HasWork()
 	if self.ActiveTool and self:ActiveTool() then return true end
 	if getn(self.temps) > 0 then return true end
+	if self.HasMarkers and self:HasMarkers() then return true end
 	for _, scene in ipairs(self.db.scenes) do
 		if scene.visible then
 			for _, m in ipairs(scene.meshes) do
@@ -1040,7 +1185,7 @@ function AVR:CheckDecals()
 end
 
 function AVR:OnFrame()
-	nLines, nTris = 0, 0
+	nLines, nTris, nIcons = 0, 0, 0
 	decalMode = false
 	local work = self.db and self.settings.enabled and self:HasWork()
 	if not work then
@@ -1085,6 +1230,7 @@ function AVR:OnFrame()
 				self:DrawMesh(m)
 			end
 		end
+		if self.DrawMarkers then self:DrawMarkers() end
 		if self.DrawTool then self:DrawTool() end
 		if decalMode then
 			decalMode = false
@@ -1097,7 +1243,7 @@ end
 
 --[[ When to draw. OnUpdate scripts run before the game updates its camera
 	for the frame, so drawing there uses the previous frame's camera, and
-	drawings trail the view by a frame while it turns. CamInfo.dll 1.1+ calls
+	drawings trail the view by a frame while it turns. avr.dll calls
 	CamInfo.OnFrame right after the camera update: AVR draws from there when
 	it can, and from OnUpdate otherwise. The CamInfo table comes back empty
 	after a /reload (and may appear after AVR loads), so the hook is checked
@@ -1181,9 +1327,11 @@ events:SetScript("OnEvent", function()
 	elseif event == "PLAYER_ENTERING_WORLD" then
 		AVR:ResetPivotProbe()
 		groupDirty = true
+		if AVR.OnRosterChanged then AVR:OnRosterChanged() end
 	elseif event == "CHAT_MSG_ADDON" then
 		if AVR.OnAddonMessage then AVR:OnAddonMessage(arg1, arg2, arg3, arg4) end
 	else
 		groupDirty = true
+		if AVR.OnRosterChanged then AVR:OnRosterChanged() end
 	end
 end)

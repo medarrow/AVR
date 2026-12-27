@@ -34,7 +34,9 @@ The DLL registers the global table `CamInfo`. Its name is kept from `CamInfo.dll
 | `CamInfo.Field(offset)` | the float at `camera + offset` (`0..0x1FC`), for research |
 | `CamInfo.Frame()` | how many camera updates there have been (one per rendered frame) |
 | `CamInfo.OnFrame` | set it to a function and the DLL calls it every frame, right after the camera update and before the frame is drawn. Script errors show as usual |
-| `CamInfo.Version` | the DLL version, `"2.0.0"` |
+| `CamInfo.Trace(x1, y1, z1, x2, y2, z2)` | `hx, hy, hz, fraction`: the first terrain or building surface (WMOs included) on the segment, using the client's `CWorld::Intersect` (0x672170) with the line-of-sight flags `0x100111`. `nil` when nothing is hit, there is no world, or the segment is over 150 yards (longer queries have crashed the client). Since 2.2.0 |
+| `CamInfo.Ground(x, y, zTop, zBottom)` | the height of the first surface straight down from `zTop` to `zBottom`, or `nil`. Since 2.2.0 |
+| `CamInfo.Version` | the DLL version, `"2.2.0"` |
 
 - Position: world yards, in the same frame as `UnitPosition` (x north, y west, z up). This is the eye position the game renders from.
 - `f`, `r`, `u`: the rows of the camera's rotation matrix. `f` points forward and `u` points up. `r` is horizontal and points to the screen's **left**, as the client stores it.

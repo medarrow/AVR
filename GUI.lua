@@ -5,8 +5,9 @@ local getn, tinsert, tremove = table.getn, table.insert, table.remove
 local floor = math.floor
 
 local ROWS = 6       -- visible rows in the mesh list
-local SLOTS = 12     -- editor field slots
-local WIDTH = 400
+local SLOTS = 21     -- editor field slots, three columns
+local COLS = 3
+local WIDTH = 560
 
 local gui
 local selected       -- index into the current scene's meshes
@@ -16,9 +17,13 @@ local loading = false
 -- Fields every anchored mesh has, after its own.
 local anchorFields = {
 	{ key = "unit", label = "Unit / name", kind = "text" },
+	{ key = "unit2", label = "Unit / name 2", kind = "text" },
 	{ key = "followRotation", label = "Follow facing", kind = "bool" },
+	{ key = "center", label = "Centre between", kind = "bool" },
+	{ key = "gap", label = "End gap (yd)", kind = "number" },
 	{ key = "ox", label = "Forward (yd)", kind = "number" },
 	{ key = "oy", label = "Right (yd)", kind = "number" },
+	{ key = "oz", label = "Up (yd)", kind = "number" },
 }
 local commonFields = {
 	{ key = "color", label = "Colour", kind = "color" },
@@ -38,7 +43,9 @@ local function FieldsFor(m)
 		for _, f in ipairs(def.fields) do tinsert(list, f) end
 	end
 	if def and not def.absolute then
-		for _, f in ipairs(anchorFields) do tinsert(list, f) end
+		for _, f in ipairs(anchorFields) do
+			if not (def.alwaysFollow and f.key == "followRotation") then tinsert(list, f) end
+		end
 	end
 	for _, f in ipairs(commonFields) do tinsert(list, f) end
 	return list
@@ -74,13 +81,13 @@ local function PickColor(m)
 	local function Apply()
 		m.r, m.g, m.b = ColorPickerFrame:GetColorRGB()
 		m.a = 1 - OpacitySliderFrame:GetValue()
-		AVR:RefreshGUI()
+		AVR:Changed()
 	end
 	ColorPickerFrame.func = Apply
 	ColorPickerFrame.opacityFunc = Apply
 	ColorPickerFrame.cancelFunc = function()
 		m.r, m.g, m.b, m.a = r, g, b, a
-		AVR:RefreshGUI()
+		AVR:Changed()
 	end
 	ColorPickerFrame.hasOpacity = true
 	ColorPickerFrame.opacity = 1 - a
@@ -112,26 +119,30 @@ local function ApplyEdit(slot)
 		else
 			m.unit = text
 		end
+	elseif f.key == "unit2" then
+		-- a new second unit replaces a pinned second point; empty drops both
+		m.x2, m.y2, m.z2 = nil, nil, nil
+		if text == "" then m.unit2 = nil else m.unit2 = text end
 	else
 		if text == "" then text = nil end
 		m[f.key] = text
 	end
-	AVR:RefreshGUI()
+	AVR:Changed()
 end
 
 local function CreateSlot(parent, i)
 	local slot = {}
-	local col = math.mod(i - 1, 2)
-	local row = floor((i - 1) / 2)
-	local x, y = 16 + col * 190, -280 - row * 26
+	local col = math.mod(i - 1, COLS)
+	local row = floor((i - 1) / COLS)
+	local x, y = 16 + col * 178, -274 - row * 26
 
 	slot.label = parent:CreateFontString(nil, "ARTWORK", "GameFontNormalSmall")
 	slot.label:SetPoint("TOPLEFT", parent, "TOPLEFT", x, y - 5)
-	slot.label:SetWidth(90)
+	slot.label:SetWidth(92)
 	slot.label:SetJustifyH("LEFT")
 
 	slot.edit = CreateFrame("EditBox", "AVRGuiEdit" .. i, parent, "InputBoxTemplate")
-	slot.edit:SetWidth(70)
+	slot.edit:SetWidth(66)
 	slot.edit:SetHeight(20)
 	slot.edit:SetPoint("TOPLEFT", parent, "TOPLEFT", x + 100, y)
 	slot.edit:SetAutoFocus(false)
@@ -148,7 +159,7 @@ local function CreateSlot(parent, i)
 		local m = SelectedMesh()
 		if m and slot.field then
 			m[slot.field.key] = this:GetChecked() and true or nil
-			AVR:RefreshGUI()
+			AVR:Changed()
 		end
 	end)
 	slot.check:SetPoint("TOPLEFT", parent, "TOPLEFT", x + 94, y + 2)
@@ -297,7 +308,7 @@ end
 local function CreateGUI()
 	gui = CreateFrame("Frame", "AVRGui", UIParent)
 	gui:SetWidth(WIDTH)
-	gui:SetHeight(560)
+	gui:SetHeight(652)
 	gui:SetPoint("CENTER", UIParent, "CENTER", 0, 0)
 	gui:SetFrameStrata("DIALOG")
 	gui:SetBackdrop({
@@ -360,6 +371,13 @@ local function CreateGUI()
 		AVR:GetScene().visible = this:GetChecked() and true or false
 	end)
 	gui.visible:SetPoint("TOPLEFT", gui, "TOPLEFT", 16, -94)
+	gui.sync = Check(gui, "Sync to group (resend on every change)", function()
+		local scene = AVR:GetScene()
+		scene.sync = this:GetChecked() and true or nil
+		if scene.sync then AVR:ShareScene(scene) end
+		AVR:RefreshGUI()
+	end)
+	gui.sync:SetPoint("TOPLEFT", gui, "TOPLEFT", 140, -94)
 	local share = Button(gui, "Share with group", 130, function() AVR:ShareScene() end)
 	share:SetPoint("TOPRIGHT", gui, "TOPRIGHT", -20, -95)
 
@@ -409,7 +427,7 @@ local function CreateGUI()
 		if selected then
 			tremove(AVR:GetScene().meshes, selected)
 			selected = nil
-			AVR:RefreshGUI()
+			AVR:Changed()
 		end
 	end)
 	remove:SetPoint("LEFT", add, "RIGHT", 4, 0)
@@ -417,7 +435,7 @@ local function CreateGUI()
 		local m = SelectedMesh()
 		if m and m.unit then
 			if not AVR:PinMesh(m) then AVR:Print("Cannot pin: the mesh has no position right now.") end
-			AVR:RefreshGUI()
+			AVR:Changed()
 		end
 	end)
 	pin:SetPoint("LEFT", remove, "RIGHT", 4, 0)
@@ -430,15 +448,84 @@ local function CreateGUI()
 	gui.slots = {}
 	for i = 1, SLOTS do gui.slots[i] = CreateSlot(gui, i) end
 
+	-- raid markers
+	local mkLabel = gui:CreateFontString(nil, "ARTWORK", "GameFontNormalSmall")
+	mkLabel:SetPoint("TOPLEFT", gui, "TOPLEFT", 16, -464)
+	mkLabel:SetText("Raid markers:")
+	gui.markers = {}
+	for i = 1, 8 do
+		local b = CreateFrame("Button", "AVRGuiMarker" .. i, gui)
+		b:SetWidth(22)
+		b:SetHeight(22)
+		b:SetPoint("TOPLEFT", gui, "TOPLEFT", 98 + (i - 1) * 25, -458)
+		local t = b:CreateTexture(nil, "ARTWORK")
+		t:SetAllPoints(b)
+		t:SetTexture(AVR.markerTexture)
+		t:SetTexCoord(AVR:MarkerTexCoord(i))
+		b.tex = t
+		b.index = i
+		b:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+		b:SetScript("OnClick", function()
+			if IsShiftKeyDown() then
+				AVR:ClearMarker(this.index)
+			elseif arg1 == "RightButton" then
+				AVR:PlaceMarker(this.index, "here")
+			else
+				AVR:StartTool("marker", this.index)
+			end
+		end)
+		b:SetScript("OnEnter", function()
+			GameTooltip:SetOwner(this, "ANCHOR_TOP")
+			GameTooltip:SetText(AVR.markerInfo[this.index].name)
+			GameTooltip:AddLine("Click, then click the ground: place it there", 1, 1, 1)
+			GameTooltip:AddLine("Right-click: place it at your feet", 1, 1, 1)
+			GameTooltip:AddLine("Shift-click: remove it", 1, 1, 1)
+			GameTooltip:Show()
+		end)
+		b:SetScript("OnLeave", function() GameTooltip:Hide() end)
+		gui.markers[i] = b
+	end
+	local clearMk = Button(gui, "Clear markers", 100, function() AVR:ClearMarker() end)
+	clearMk:SetPoint("TOPLEFT", gui, "TOPLEFT", 304, -458)
+	gui.markerIcons = Check(gui, "Icons", function()
+		AVR.settings.markerIcons = this:GetChecked() and true or false
+	end)
+	gui.markerIcons:SetPoint("TOPLEFT", gui, "TOPLEFT", 410, -457)
+
+	-- sharing: receive mode and the leader lock
+	local receiveOrder = { auto = "ask", ask = "never", never = "auto" }
+	gui.receive = Button(gui, "Receive: Auto", 110, function()
+		local s = AVR.settings
+		s.share = receiveOrder[s.share or "auto"] or "auto"
+		AVR:RefreshGUI()
+	end)
+	gui.receive:SetPoint("TOPLEFT", gui, "TOPLEFT", 16, -486)
+	gui.lock = Check(gui, "Leader lock", function()
+		AVR.settings.lock = this:GetChecked() and true or false
+		AVR:AnnounceLock()
+		AVR:RefreshGUI()
+	end)
+	gui.lock:SetPoint("TOPLEFT", gui, "TOPLEFT", 134, -485)
+	gui.lockAssists = Check(gui, "Assists too", function()
+		AVR.settings.lockAssists = this:GetChecked() and true or false
+		AVR:AnnounceLock()
+		AVR:RefreshGUI()
+	end)
+	gui.lockAssists:SetPoint("TOPLEFT", gui, "TOPLEFT", 230, -485)
+	gui.lockNote = gui:CreateFontString(nil, "ARTWORK", "GameFontDisableSmall")
+	gui.lockNote:SetPoint("TOPLEFT", gui, "TOPLEFT", 330, -491)
+	gui.lockNote:SetWidth(WIDTH - 346)
+	gui.lockNote:SetJustifyH("LEFT")
+
 	-- calibration
 	local cal = gui:CreateFontString(nil, "ARTWORK", "GameFontNormalSmall")
-	cal:SetPoint("TOPLEFT", gui, "TOPLEFT", 16, -444)
+	cal:SetPoint("TOPLEFT", gui, "TOPLEFT", 16, -518)
 	cal:SetText("Calibration - adjust until a circle sits flat around your feet")
 
 	gui.height = Slider(gui, "AVRGuiHeight", "Camera height", 0, 5, 0.1, function(v)
 		AVR.settings.pivotHeight = v
 	end)
-	gui.height:SetPoint("TOPLEFT", gui, "TOPLEFT", 20, -474)
+	gui.height:SetPoint("TOPLEFT", gui, "TOPLEFT", 20, -548)
 	gui.fov = Slider(gui, "AVRGuiFov", "Vertical FoV", 20, 90, 0.5, function(v)
 		AVR.settings.fov = v
 	end)
@@ -459,13 +546,13 @@ local function CreateGUI()
 		AVR.decalFailed = nil
 		AVR:RefreshGUI()
 	end)
-	gui.ground:SetPoint("TOPLEFT", gui, "TOPLEFT", 14, -512)
+	gui.ground:SetPoint("TOPLEFT", gui, "TOPLEFT", 14, -586)
 	gui.screen = Check(gui, "Screen space", function()
 		AVR.settings.screen = this:GetChecked() and true or nil
 		AVR.decalFailed = nil
 		AVR:RefreshGUI()
 	end)
-	gui.screen:SetPoint("TOPLEFT", gui, "TOPLEFT", 150, -512)
+	gui.screen:SetPoint("TOPLEFT", gui, "TOPLEFT", 150, -586)
 	local meshOrder = { auto = "2d", ["2d"] = "3d", ["3d"] = "off", off = "auto" }
 	gui.mesh = Button(gui, "Mesh: Auto", 96, function()
 		local s = AVR.settings
@@ -474,9 +561,9 @@ local function CreateGUI()
 		AVR.decalFailed = nil
 		AVR:RefreshGUI()
 	end)
-	gui.mesh:SetPoint("TOPLEFT", gui, "TOPLEFT", 276, -513)
+	gui.mesh:SetPoint("TOPLEFT", gui, "TOPLEFT", 276, -587)
 	gui.drawNote = gui:CreateFontString(nil, "ARTWORK", "GameFontDisableSmall")
-	gui.drawNote:SetPoint("TOPLEFT", gui, "TOPLEFT", 18, -538)
+	gui.drawNote:SetPoint("TOPLEFT", gui, "TOPLEFT", 18, -612)
 	gui.drawNote:SetWidth(WIDTH - 36)
 	gui.drawNote:SetJustifyH("LEFT")
 end
@@ -502,6 +589,18 @@ function AVR:RefreshGUI()
 	end
 	gui.sceneName:SetText(scene.name .. "  (" .. self.db.current .. "/" .. getn(self.db.scenes) .. ")")
 	gui.visible:SetChecked(scene.visible and 1 or nil)
+	gui.sync:SetChecked(scene.sync and 1 or nil)
+	gui.markerIcons:SetChecked(self.settings.markerIcons ~= false and 1 or nil)
+	do
+		local s = self.settings
+		local labels = { auto = "Receive: Auto", ask = "Receive: Ask", never = "Receive: Off" }
+		gui.receive:SetText(labels[s.share or "auto"] or "Receive: Auto")
+		gui.lock:SetChecked(s.lock and 1 or nil)
+		gui.lockAssists:SetChecked(s.lockAssists and 1 or nil)
+		gui.lockNote:SetText(self:LockSummary())
+		local mk = self.db.markers or {}
+		for i = 1, 8 do gui.markers[i].tex:SetAlpha(mk[i] and 1 or 0.45) end
+	end
 	if self.cam.ok or self.cam.idle or not self.settings.enabled then
 		gui.status:SetText("")
 	else
@@ -562,13 +661,21 @@ local help = {
 	"/avr cone [length] [angle] [unit] - cone in front of a unit",
 	"/avr mark - marker on the ground where you stand",
 	"/avr blink - marker 20 yards ahead of you",
+	"/avr arrow [length] [unit] [unit2] - arrow along the facing, or from unit to unit2",
+	"/avr line [length] [unit] [unit2] - line (Width in the editor makes it a beam)",
+	"/avr donut [inner] [outer] [unit] - ring between two radii",
+	"/avr dragon [unit] - breath cone, tail swipe and safe flanks (default: target)",
+	"/avr sphere [radius] [unit], cylinder [radius] [height] [unit], cone3d [length] [angle] [unit] - 3D shapes cut by the terrain",
+	"/avr marker <1-8|skull|...> [here|cursor|unit] - drop a raid marker; /avr marker clear [n]",
 	"/avr range [radius] - range warning circle around you",
 	"/avr groupmarks [range] - mark nearby group members",
 	"/avr draw | measure - mouse tools (right-click to finish)",
 	"/avr scene <name> - switch to a scene, creating it if needed",
 	"/avr clear - empty the current scene",
 	"/avr share - send the current scene to your group",
-	"/avr receive on | off - accept or ignore scenes shared by others",
+	"/avr sync on | off - resend the current scene to the group whenever it changes",
+	"/avr receive auto | ask | off - take, ask about, or ignore scenes shared by others",
+	"/avr lock on | off, lock assists on | off - as leader: only you (and assists) may share drawings",
 	"/avr height <yd|auto>, fov <deg|auto>, yawsign, pitchsign, width <n> - calibration",
 	"/avr caminfo on | off - use avr.dll's live camera when it is loaded",
 	"/avr ground on | off - ground projection: marks on terrain and buildings (avr.dll)",
@@ -577,6 +684,21 @@ local help = {
 	"/avr drawing - what avr.dll drew last frame",
 	"/avr status - what the camera maths is seeing",
 }
+
+-- One line on who may share drawings right now.
+function AVR:LockSummary()
+	local locked, assists, leader, hasAVR = self:LockState()
+	if not leader then
+		return self.settings.lock and "Lock applies when you lead a group." or "Not in a group."
+	end
+	if leader == UnitName("player") then
+		if locked then return assists and "You lead: you and assists share." or "You lead: only you share." end
+		return "You lead: anyone may share."
+	end
+	if not hasAVR then return leader .. " has no AVR: anyone may share." end
+	if locked then return leader .. " locked sharing" .. (assists and " (+ assists)." or ".") end
+	return leader .. " allows anyone to share."
+end
 
 function AVR:DrawingSummary()
 	local ground, screen, mesh = self:DrawModes()
@@ -630,6 +752,47 @@ SlashCmdList["AVR"] = function(msg)
 		Place("marker", {}, "here")
 	elseif cmd == "blink" then
 		AVR:AddMesh("marker", { unit = "player", followRotation = true, ox = 20 })
+	elseif cmd == "arrow" or cmd == "line" then
+		local over = { length = tonumber(args[1]) or (cmd == "arrow" and 10 or 20) }
+		if args[3] then over.unit2 = args[3] end
+		Place(cmd, over, args[2])
+	elseif cmd == "donut" then
+		Place("donut", { inner = tonumber(args[1]) or 6, radius = tonumber(args[2]) or 15 }, args[3])
+	elseif cmd == "dragon" then
+		Place("dragon", {}, args[1])
+	elseif cmd == "sphere" then
+		Place("sphere", { radius = tonumber(args[1]) or 8 }, args[2])
+	elseif cmd == "cylinder" then
+		Place("cylinder", { radius = tonumber(args[1]) or 8, height = tonumber(args[2]) or 10 }, args[3])
+	elseif cmd == "cone3d" then
+		Place("cone3d", { length = tonumber(args[1]) or 15, angle = tonumber(args[2]) or 40 }, args[3])
+	elseif cmd == "marker" or cmd == "markers" then
+		local a = string.lower(args[1] or "")
+		if a == "clear" then
+			AVR:ClearMarker(args[2])
+		elseif a == "" then
+			AVR:Print("/avr marker <1-8|star|circle|diamond|triangle|moon|square|cross|skull> [here|cursor|unit]; /avr marker clear [n]")
+		else
+			AVR:PlaceMarker(a, args[2] and string.lower(args[2]) == "cursor" and "cursor" or args[2])
+		end
+	elseif cmd == "sync" then
+		local scene = AVR:GetScene()
+		local v = string.lower(args[1] or "")
+		if v == "on" then scene.sync = true elseif v == "off" then scene.sync = nil end
+		AVR:Print("Sync for scene '" .. scene.name .. "': " .. (scene.sync and "on" or "off"))
+		if v == "on" then AVR:ShareScene(scene) end
+		AVR:RefreshGUI()
+	elseif cmd == "lock" then
+		local a, b = string.lower(args[1] or ""), string.lower(args[2] or "")
+		if a == "on" or a == "off" then
+			s.lock = a == "on"
+		elseif a == "assists" and (b == "on" or b == "off") then
+			s.lockAssists = b == "on"
+		end
+		AVR:AnnounceLock()
+		AVR:Print("Leader lock: " .. (s.lock and "on" or "off") .. ", assists too: " .. (s.lockAssists and "yes" or "no")
+			.. ". " .. AVR:LockSummary())
+		AVR:RefreshGUI()
 	elseif cmd == "range" then
 		AVR:AddMesh("range", { radius = tonumber(args[1]) or 10 })
 	elseif cmd == "groupmarks" then
@@ -658,8 +821,13 @@ SlashCmdList["AVR"] = function(msg)
 	elseif cmd == "share" then
 		AVR:ShareScene()
 	elseif cmd == "receive" then
-		if args[1] == "on" then s.share = "ask" elseif args[1] == "off" then s.share = "never" end
-		AVR:Print("Scenes shared by others: " .. (s.share == "never" and "ignored" or "offered to you"))
+		local v = string.lower(args[1] or "")
+		if v == "auto" or v == "on" then s.share = "auto"
+		elseif v == "ask" then s.share = "ask"
+		elseif v == "off" or v == "never" then s.share = "never" end
+		local what = { auto = "added straight away", ask = "offered to you", never = "ignored" }
+		AVR:Print("Scenes shared by others: " .. (what[s.share] or what.auto) .. ". Raid markers from the leader and assists always show.")
+		AVR:RefreshGUI()
 	elseif cmd == "height" then
 		s.pivotHeight = tonumber(args[1])
 		AVR:Print(string.format("Camera height: %.2f yd%s", AVR:PivotHeight(), s.pivotHeight and "" or " (auto)"))

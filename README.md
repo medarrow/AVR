@@ -75,18 +75,83 @@ remove marks. `/avr help` lists every command.
 | `/avr cone [length] [angle] [unit]` | Cone in front of a unit |
 | `/avr mark` | Marker on the ground where you stand |
 | `/avr blink` | Marker 20 yards in front of you |
+| `/avr arrow [length] [unit] [unit2]` | Arrow along a unit's facing, or from `unit` to `unit2` |
+| `/avr line [length] [unit] [unit2]` | Line; give it a **Width** in the editor and it becomes a beam (rectangle) |
+| `/avr donut [inner] [outer] [unit]` | Ring between two radii |
+| `/avr dragon [unit]` | Dragon pattern: breath cone, tail swipe and the safe flanks (default: your target) |
+| `/avr sphere [radius] [unit]` | 3D sphere, cut by the terrain (see below) |
+| `/avr cylinder [radius] [height] [unit]` | 3D cylinder |
+| `/avr cone3d [length] [angle] [unit]` | 3D cone from the unit along its facing |
+| `/avr marker <1-8\|skull\|...> [here\|cursor\|unit]` | Drop a raid marker; `/avr marker clear [n]` removes one or all |
 | `/avr range [radius]` | Circle around you that turns red when a group member is inside it |
 | `/avr groupmarks [range]` | Hexagon under each nearby group member |
 | `/avr draw`, `/avr measure` | Mouse tools: drag with the left button, right-click to finish |
 | `/avr scene <name>` | Switch to a scene, creating it if needed |
 | `/avr clear` | Empty the current scene |
 | `/avr share` | Send the current scene to your party or raid |
-| `/avr receive on\|off` | Accept or ignore scenes others share. Accepting always asks first. |
+| `/avr sync on\|off` | Send the current scene again whenever you change it |
+| `/avr receive auto\|ask\|off` | Take scenes others share straight away, ask first, or ignore them |
+| `/avr lock on\|off`, `/avr lock assists on\|off` | As group leader: only you (and your assists) may share drawings |
 | `/avr on\|off` | Turn drawing on or off |
 | `/avr status` | Show what AVR is reading from the client |
 
 A unit can be a token (`player`, `target`, `party2`, `raid14`, `focus`,
 `nameplate3`, a GUID) or a player's name.
+
+### Shape settings
+
+Every shape that follows a unit has these in the editor:
+
+- **Unit / name 2**: a second anchor. The shape then faces from the first unit to
+  the second, whatever way they face. Arrows and lines run from one to the other.
+- **Centre between**: puts the shape half way between the two anchors (an arrow or
+  line then gets its own length, centred there).
+- **End gap (yd)**: arrows and lines start and stop this far from the anchors.
+- **Forward / Right / Up (yd)**: moves the shape along its facing, or up.
+
+**Pin here** fixes both anchors to the ground where they are now.
+
+**Dragon pattern** always turns with its unit's facing (it has no Follow facing
+box, and a second anchor only serves Centre between). It draws the breath cone in front (the shape's colour), the tail
+swipe behind (yellow) and the safe zones at the flanks (green). The two hazard
+angles, their lengths, the safe zone's inner and outer radius, and the safe
+margin (degrees kept clear of both hazards) are all adjustable.
+
+### 3D shapes
+
+**Sphere**, **Cylinder** and **Cone (3D)** are volumes. Without a cut they are drawn
+as wireframes (best with the 3D mesh). With **Cut terrain** only the line where the
+shape meets the ground and buildings is drawn, instances and cities included; with
+**Cut plane**, where it meets the flat plane at the anchor's feet. Both can be on.
+**Filled** fills the slice. **Up** raises the shape; a cone's **Tilt** points it up
+(+) or down (-).
+
+Cut terrain needs avr.dll 2.2 or later, which traces the world. Without it the
+flat plane stands in. Props such as crates and pillars aren't traced, and the
+ground is looked up four times a second while a shape moves.
+
+### Raid markers
+
+The eight raid symbols can be dropped on the ground, like the world markers of
+later expansions: from the **Raid markers** row of the window (click a symbol, then
+the ground; right-click puts it at your feet; shift-click removes it) or with
+`/avr marker`. `/avr marker skull cursor` in a key-bound macro drops it under the
+mouse. In a raid only the leader and assists can place them; in a party anyone can.
+Everyone with AVR sees them, whatever their setting for shared drawings.
+
+### Sharing and the leader lock
+
+**Share with group** sends the current scene; with **Sync to group** on it is
+sent again two seconds after each change, and replaces the copy others already
+have. **Receive** sets what happens to scenes others send: **Auto** adds them
+straight away, **Ask** asks first (updates to a scene you already accepted come in
+without asking), **Off** ignores them.
+
+A leader with AVR 1.4 or later can tick **Leader lock**: then only the leader may
+share drawings, plus the assists with **Assists too**. Everyone else's AVR ignores
+scenes from anyone else, and refuses to send them. When the leader has no AVR (or
+an older one) anyone may share. The line next to the lock says who may share right
+now.
 
 ### Calibration
 
@@ -110,6 +175,10 @@ with the left mouse button:
 **Auto** returns both values to the estimates.
 
 ## API for other addons
+
+Besides the calls below, `AVR:PlaceMarker(n, "here"|"cursor"|unit)`,
+`AVR:ClearMarker([n])`, `AVR:Ground(x, y, zTop, zBottom)` and
+`AVR:Trace(x1, y1, z1, x2, y2, z2)` (the last two need avr.dll 2.2) are available.
 
 ```lua
 -- Red 8-yard circle around a unit for 5 seconds

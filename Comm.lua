@@ -1,11 +1,26 @@
 --[[ AVR scene sharing over the addon channel.
 
 	A scene is serialized to text, cut into chunks and sent to the party or
-	raid. Receivers are asked before anything is added. Incoming data is
-	parsed, never executed, and only known mesh types and plain values get
-	through.
+	raid. Incoming data is parsed, never executed, and only known mesh types
+	and plain values get through. What receivers do with it is their choice
+	(settings.share): add it straight away ("auto"), ask ("ask") or ignore it
+	("never"). A scene shared with "Sync" on is sent again whenever its owner
+	changes it, and replaces the copy a receiver already has.
 
-	Wire format, one chunk:  <id>:<index>:<total>:<data>
+	Leader lock: a raid (or party) leader running AVR 1.4+ can allow only
+	themself, or themself and their assists, to share drawings
+	(settings.lock / lockAssists). The leader announces it; everyone's AVR
+	then ignores drawings from anyone else. A leader without AVR (or with an
+	older one) announces nothing, and anyone may share.
+
+	Raid markers are always taken from the leader and assists (in a party,
+	from anyone), whatever settings.share says.
+
+	Wire formats:
+	  scene chunk   <id>:<index>:<total>:<data>
+	  marker        M:<n>:<x>:<y>:<z>:<map>   (n 1..8)   M:<n>:-  (clear; n 0 = all)
+	  leader lock   L:<lock 0/1>:<assists 0/1>
+	  query         Q                         (the leader answers with L)
 	Serialized values:  n<number>;   s<length>:<text>   T   F   {<key><value>...}
 ]]
 
@@ -104,22 +119,144 @@ sender:SetScript("OnUpdate", function()
 	SendAddonMessage(PREFIX, item.msg, item.channel)
 end)
 
-function AVR:ShareScene(scene)
-	scene = scene or self:GetScene()
-	local channel
-	if GetNumRaidMembers() > 0 then channel = "RAID"
-	elseif GetNumPartyMembers() > 0 then channel = "PARTY" end
-	if not channel then
-		self:Print("You are not in a group - nobody to share with.")
+function AVR:GroupChannel()
+	if GetNumRaidMembers() > 0 then return "RAID" end
+	if GetNumPartyMembers() > 0 then return "PARTY" end
+	return nil
+end
+
+-- Short control messages go before queued scene chunks.
+function AVR:SendControl(msg)
+	local channel = self:GroupChannel()
+	if not channel then return end
+	tinsert(queue, 1, { channel = channel, msg = msg })
+	sender:Show()
+end
+
+-------------------------------------------------------------------------------
+-- Ranks and the leader lock
+-------------------------------------------------------------------------------
+
+-- 2 = leader, 1 = assist, 0 = member, nil = not in your group.
+function AVR:Rank(name)
+	if not name then return nil end
+	local n = GetNumRaidMembers()
+	if n > 0 then
+		for i = 1, n do
+			local rname, rank = GetRaidRosterInfo(i)
+			if rname == name then return rank or 0 end
+		end
+		return nil
+	end
+	if GetNumPartyMembers() == 0 then return nil end
+	if name == UnitName("player") then return IsPartyLeader() and 2 or 0 end
+	for i = 1, GetNumPartyMembers() do
+		local u = "party" .. i
+		if UnitName(u) == name then return UnitIsPartyLeader(u) and 2 or 0 end
+	end
+	return nil
+end
+
+function AVR:LeaderName()
+	local n = GetNumRaidMembers()
+	if n > 0 then
+		for i = 1, n do
+			local rname, rank = GetRaidRosterInfo(i)
+			if rank == 2 then return rname end
+		end
+		return nil
+	end
+	if GetNumPartyMembers() == 0 then return nil end
+	if IsPartyLeader() then return UnitName("player") end
+	for i = 1, GetNumPartyMembers() do
+		if UnitIsPartyLeader("party" .. i) then return UnitName("party" .. i) end
+	end
+	return nil
+end
+
+--[[ The lock in force: locked, assistsToo, leaderName, leaderHasAVR.
+	Yours when you lead; the leader's last announcement otherwise; open when
+	the leader has not announced (no AVR, or an old one). ]]
+function AVR:LockState()
+	local leader = self:LeaderName()
+	if not leader then return false, false, nil, false end
+	if leader == UnitName("player") then
+		return self.settings.lock and true or false, self.settings.lockAssists and true or false, leader, true
+	end
+	local l = self.leaderLock
+	if l and l.name == leader then return l.lock, l.assists, leader, true end
+	return false, false, leader, false
+end
+
+-- May this group member share drawings right now?
+function AVR:MayShare(name)
+	local locked, assists = self:LockState()
+	if not locked then return true end
+	local rank = self:Rank(name)
+	return rank == 2 or (rank == 1 and assists)
+end
+
+-- May this group member place raid markers? (yourself out of a group: yes)
+function AVR:MayMark(name)
+	if GetNumRaidMembers() > 0 then
+		local rank = self:Rank(name)
+		return rank and rank >= 1
+	end
+	return true
+end
+
+local lastAnnounce, lastQuery, lastLeader = 0, 0, nil
+
+function AVR:AnnounceLock()
+	if self:LeaderName() ~= UnitName("player") then return end
+	lastAnnounce = GetTime()
+	self:SendControl("L:" .. (self.settings.lock and 1 or 0) .. ":" .. (self.settings.lockAssists and 1 or 0))
+end
+
+function AVR:OnRosterChanged()
+	if not self.settings then return end
+	local leader = self:LeaderName()
+	if not leader then
+		self.leaderLock, lastLeader = nil, nil
 		return
 	end
-	if getn(scene.meshes) == 0 then
-		self:Print("Scene '" .. scene.name .. "' is empty.")
+	local me = UnitName("player")
+	if leader == me then
+		if leader ~= lastLeader or GetTime() - lastAnnounce > 30 then self:AnnounceLock() end
+	elseif leader ~= lastLeader and GetTime() - lastQuery > 10 then
+		lastQuery = GetTime()
+		self:SendControl("Q")
+	end
+	lastLeader = leader
+end
+
+-------------------------------------------------------------------------------
+-- Scenes
+-------------------------------------------------------------------------------
+
+-- quiet: no chat lines (automatic sync).
+function AVR:ShareScene(scene, quiet)
+	scene = scene or self:GetScene()
+	local channel = self:GroupChannel()
+	if not channel then
+		if not quiet then self:Print("You are not in a group - nobody to share with.") end
+		return
+	end
+	if not self:MayShare(UnitName("player")) then
+		if not quiet then
+			local _, assists, leader = self:LockState()
+			self:Print("Drawing sync is locked by " .. tostring(leader)
+				.. (assists and " (leader and assists only)." or " (leader only)."))
+		end
+		return
+	end
+	if getn(scene.meshes) == 0 and not scene.sync then
+		if not quiet then self:Print("Scene '" .. scene.name .. "' is empty.") end
 		return
 	end
 
 	local out = {}
-	Ser({ name = scene.name, meshes = scene.meshes }, out)
+	Ser({ name = scene.name, meshes = scene.meshes, sync = scene.sync and true or nil }, out)
 	local data = table.concat(out)
 	local len = string.len(data)
 	local total = math.ceil(len / CHUNK)
@@ -135,7 +272,28 @@ function AVR:ShareScene(scene)
 		})
 	end
 	sender:Show()
-	self:Print("Sharing scene '" .. scene.name .. "' with your " .. string.lower(channel) .. ".")
+	if not quiet then self:Print("Sharing scene '" .. scene.name .. "' with your " .. string.lower(channel) .. ".") end
+end
+
+-- Scenes with Sync on are sent again two seconds after the last change.
+local syncAt
+local syncFrame = CreateFrame("Frame")
+syncFrame:Hide()
+syncFrame:SetScript("OnUpdate", function()
+	if not syncAt or GetTime() < syncAt then return end
+	syncAt = nil
+	this:Hide()
+	local scene = AVR:GetScene()
+	if scene and scene.sync then AVR:ShareScene(scene, true) end
+end)
+
+function AVR:SceneChanged()
+	if not self.db then return end
+	local scene = self:GetScene()
+	if not scene or not scene.sync or not self:GroupChannel() then return end
+	if not self:MayShare(UnitName("player")) then return end
+	syncAt = GetTime() + 2
+	syncFrame:Show()
 end
 
 -------------------------------------------------------------------------------
@@ -156,6 +314,7 @@ local function Sanitize(scene)
 	if type(scene) ~= "table" or type(scene.meshes) ~= "table" then return nil end
 	local clean = { name = "Shared", visible = true, meshes = {} }
 	if type(scene.name) == "string" then clean.name = string.sub(scene.name, 1, 40) end
+	if scene.sync == true then clean.sync = true end
 	for _, m in ipairs(scene.meshes) do
 		if type(m) == "table" and type(m.type) == "string" and AVR.types[m.type] then
 			local c = {}
@@ -184,7 +343,7 @@ local function Sanitize(scene)
 			if getn(clean.meshes) >= 100 then break end
 		end
 	end
-	if getn(clean.meshes) == 0 then return nil end
+	if getn(clean.meshes) == 0 and not clean.sync then return nil end
 	return clean
 end
 
@@ -196,6 +355,7 @@ StaticPopupDialogs["AVR_ACCEPT_SCENE"] = {
 		if not pending then return end
 		local scene = pending.scene
 		scene.name = scene.name .. " (" .. pending.from .. ")"
+		scene.from, scene.sync = pending.from, nil
 		local i = AVR:FindScene(scene.name)
 		if i then
 			AVR.db.scenes[i] = scene
@@ -214,10 +374,62 @@ StaticPopupDialogs["AVR_ACCEPT_SCENE"] = {
 	hideOnEscape = 1,
 }
 
+local function OnControl(self, msg, from)
+	local kind = string.sub(msg, 1, 1)
+	if kind == "M" then
+		if not self:MayMark(from) or not self.OnMarkerMessage then return end
+		self:OnMarkerMessage(string.sub(msg, 3), from)
+	elseif kind == "L" then
+		local _, _, lock, assists = string.find(msg, "^L:([01]):([01])")
+		if lock and self:Rank(from) == 2 then
+			local was = self.leaderLock
+			self.leaderLock = { name = from, lock = lock == "1", assists = assists == "1" }
+			if self.settings.share ~= "never" and (not was or was.name ~= from or was.lock ~= (lock == "1")) then
+				if lock == "1" then
+					self:Print(from .. " locked drawing sync to the leader" .. (assists == "1" and " and assists." or "."))
+				elseif was and was.lock then
+					self:Print(from .. " unlocked drawing sync.")
+				end
+			end
+			self:RefreshGUI()
+		end
+	elseif msg == "Q" then
+		self:AnnounceLock()
+	end
+end
+
+-- Adds or updates a received scene. Returns true when it was handled
+-- without asking.
+local function TakeScene(self, scene, from, ask)
+	local name = scene.name .. " (" .. from .. ")"
+	local i = self:FindScene(name)
+	if ask and not (i and scene.sync) then return false end
+	scene.name = name
+	scene.from = from
+	scene.sync = nil -- the receiver's copy does not send itself on
+	if i then
+		-- an update: keep the receiver's choice of showing it
+		scene.visible = self.db.scenes[i].visible
+		self.db.scenes[i] = scene
+		self:RefreshGUI()
+		return true
+	end
+	tinsert(self.db.scenes, scene)
+	self:Print("Received the scene '" .. name .. "'.")
+	self:RefreshGUI()
+	return true
+end
+
 function AVR:OnAddonMessage(prefix, msg, channel, from)
 	if prefix ~= PREFIX or not from or from == UnitName("player") then return end
 	if channel ~= "RAID" and channel ~= "PARTY" then return end
-	if not self.settings or self.settings.share == "never" then return end
+	if not self.settings then return end
+	if not string.find(msg, "^%d") then
+		OnControl(self, msg, from)
+		return
+	end
+	if self.settings.share == "never" then return end
+	if not self:MayShare(from) then return end
 
 	local _, _, id, idx, total, data = string.find(msg, "^(%d+):(%d+):(%d+):(.*)$")
 	if not id then return end
@@ -250,6 +462,7 @@ function AVR:OnAddonMessage(prefix, msg, channel, from)
 	local value = Des(table.concat(rec.parts), 1, 0)
 	local scene = Sanitize(value)
 	if not scene then return end
+	if TakeScene(self, scene, from, self.settings.share == "ask") then return end
 	-- one offer at a time; an unanswered one lapses with its popup
 	if pending and GetTime() - pending.time < 65 then return end
 	pending = { scene = scene, from = from, time = GetTime() }

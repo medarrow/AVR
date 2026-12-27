@@ -2,12 +2,14 @@
 ## Title: AVR
 ## Notes: Augmented Virtual Reality. Draw circles, lines and markers on the 3D world. Requires SuperWoW or ClassicAPI.
 ## Author: medarrow
-## Version: 1.3.0
+## Version: 1.4.0
 ## X-Website: https://github.com/medarrow/AVR
 ## X-License: MIT
 ## SavedVariables: AVR_DB
 Core.lua
 Meshes.lua
+Volumes.lua
 Tools.lua
 Comm.lua
+Markers.lua
 GUI.lua

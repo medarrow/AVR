@@ -21,6 +21,12 @@
 //       OnUpdate scripts run BEFORE the camera update, so anything placed from OnUpdate uses the previous
 //       frame's camera and trails it by a frame while the view turns. Place screen-space things here instead.
 //       Errors show like any script error.
+//   CamInfo.Trace(x1, y1, z1, x2, y2, z2) -> hx, hy, hz, fraction
+//       The first terrain or building surface on the segment (the client's CWorld::Intersect with the flags
+//       UnitXP_SP3 uses for line of sight). nil when nothing is hit, there is no world, or the segment is longer
+//       than 150 yards (longer queries have crashed the client).
+//   CamInfo.Ground(x, y, zTop, zBottom) -> z
+//       Height of the first surface straight down from zTop to zBottom; nil when there is none.
 //   CamInfo.Version -> the DLL version
 //
 //   AVRDecals.Begin(cx, cy, half, zMid, zBand)   start a new set of shapes: a square of the map
@@ -212,6 +218,66 @@ int __fastcall lField(void* L) {
   return 1;
 }
 
+// CWorld::Intersect (TraceWorldSegment); SeasonFX and UnitXP_SP3 call it the same way.
+typedef bool(__fastcall* IntersectFn)(const float* p1, const float* p2, int ignored, float* hit, float* distance,
+                                      uint32_t flags);
+const auto pIntersect = reinterpret_cast<IntersectFn>(0x672170);
+constexpr uint32_t kTraceFlags = 0x100111;  // terrain and buildings; 0x100171 crashes in some dungeons
+constexpr double kMaxTrace = 150.0;
+
+// The hit point, or false. Only while a world is shown (a camera exists).
+bool trace(const float* p1, const float* p2, float* hit, float* frac) {
+  if (!camera()) return false;
+  double dx = p2[0] - p1[0], dy = p2[1] - p1[1], dz = p2[2] - p1[2];
+  double len = std::sqrt(dx * dx + dy * dy + dz * dz);
+  if (!(len > 0.001 && len <= kMaxTrace)) return false;
+  for (int i = 0; i < 3; ++i) {
+    if (!(std::fabs(p1[i]) < 100000.0f && std::fabs(p2[i]) < 100000.0f)) return false;
+  }
+  float dist = 1.0f;
+  hit[0] = hit[1] = hit[2] = 0.0f;
+  if (!pIntersect(p1, p2, 0, hit, &dist, kTraceFlags)) return false;
+  if (!(dist >= 0.0f && dist <= 1.0f)) return false;
+  *frac = dist;
+  return true;
+}
+
+int __fastcall lTrace(void* L) {
+  float p1[3], p2[3], hit[3], frac;
+  bool ok = pGetTop(L) >= 6;
+  for (int i = 0; ok && i < 6; ++i) {
+    if (pType(L, i + 1) != kTNumber) ok = false;
+    else (i < 3 ? p1[i] : p2[i - 3]) = (float)pToNumber(L, i + 1);
+  }
+  if (!ok || !trace(p1, p2, hit, &frac)) {
+    pPushNil(L);
+    return 1;
+  }
+  pPushNumber(L, hit[0]);
+  pPushNumber(L, hit[1]);
+  pPushNumber(L, hit[2]);
+  pPushNumber(L, frac);
+  return 4;
+}
+
+int __fastcall lGround(void* L) {
+  bool ok = pGetTop(L) >= 4;
+  for (int i = 1; ok && i <= 4; ++i) ok = pType(L, i) == kTNumber;
+  float p1[3], p2[3], hit[3], frac;
+  if (ok) {
+    p1[0] = p2[0] = (float)pToNumber(L, 1);
+    p1[1] = p2[1] = (float)pToNumber(L, 2);
+    p1[2] = (float)pToNumber(L, 3);
+    p2[2] = (float)pToNumber(L, 4);
+  }
+  if (!ok || !trace(p1, p2, hit, &frac)) {
+    pPushNil(L);
+    return 1;
+  }
+  pPushNumber(L, p1[2] + (p2[2] - p1[2]) * frac);
+  return 1;
+}
+
 uint32_t g_frames = 0;
 
 int __fastcall lFrame(void* L) {
@@ -224,6 +290,8 @@ const LuaReg kFunctions[] = {
     {"Get", &lGet},
     {"Project", &lProject},
     {"Field", &lField},
+    {"Trace", &lTrace},
+    {"Ground", &lGround},
     {nullptr, nullptr},
 };
 

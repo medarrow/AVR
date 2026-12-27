@@ -20,7 +20,8 @@ overlay:Hide()
 local hint = overlay:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
 hint:SetPoint("TOP", overlay, "TOP", 0, -120)
 
-local mode          -- "draw" / "measure" / nil
+local mode          -- "draw" / "measure" / "marker" / nil
+local markerIndex   -- marker being placed
 local stroke        -- flat x,y,z list being drawn
 local startX, startY, startZ, endX, endY
 
@@ -34,10 +35,15 @@ local function SetHint()
 		hint:SetText("AVR: drag with the left button to draw - right-click to finish")
 	elseif mode == "measure" then
 		hint:SetText("AVR: drag with the left button to measure - right-click to finish")
+	elseif mode == "marker" then
+		local info = AVR.markerInfo[markerIndex]
+		hint:SetText("AVR: click the ground to place " .. (info and info.name or "the marker") .. " - right-click to cancel")
 	end
 end
 
-function AVR:StartTool(which)
+-- which: "draw", "measure", or "marker" with the marker's number as 'arg'.
+function AVR:StartTool(which, arg)
+	markerIndex = arg
 	if not self:EnsureCamera() then
 		self:Print("Cannot start: " .. (self.cam.err or "drawing is disabled") .. ".")
 		return
@@ -64,7 +70,11 @@ overlay:SetScript("OnMouseDown", function()
 	end
 	local x, y, z = AVR:CursorToWorld()
 	if not x then return end
-	if mode == "draw" then
+	if mode == "marker" then
+		local i = markerIndex
+		AVR:StopTool()
+		AVR:PlaceMarker(i, nil, x, y, z)
+	elseif mode == "draw" then
 		stroke = { x, y, z }
 	elseif mode == "measure" then
 		startX, startY, startZ, endX, endY = x, y, z, x, y
