@@ -15,7 +15,7 @@ It doesn't change anything else in the game.
 ## Install
 
 1. Put `avr.dll` in the game folder, next to `WoW.exe`.
-2. Add the line `avr.dll` to `dlls.txt` (VanillaFixes). If `dlls.txt` still has `CamInfo.dll`, remove that line. `deploy.cmd` does all of this.
+2. Add the line `avr.dll` to `dlls.txt` (VanillaFixes). If `dlls.txt` still has `CamInfo.dll`, remove that line.
 3. Restart the game.
 
 `/avr status` then shows `camera: avr.dll` and what is drawing.
